@@ -1,8 +1,8 @@
 /* Offline support: serve the app shell from cache, refresh it in the background.
    GitHub API calls (sync) are never cached. Bump VERSION when shipping changes. */
-const VERSION = 'leads-v1';
+const VERSION = 'leads-v2';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'vendor/xlsx.full.min.js', 'manifest.webmanifest',
-  'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
+  'icons/favicon-64.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

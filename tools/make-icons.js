@@ -1,6 +1,6 @@
 // Rebuilds the app icons from a logo image.
-//   node tools/make-icons.js path/to/logo.(svg|png|jpg) [background-hex]
-// With no argument it uses icons/icon.svg. Needs Playwright (preinstalled in Claude Code cloud sessions).
+//   node tools/make-icons.js path/to/logo.(svg|png|jpg|webp) [background-hex]
+// With no argument it uses icons/icon.svg (removed once a logo was supplied). Needs Playwright (preinstalled in Claude Code cloud sessions).
 const path = require('path'); const fs = require('fs');
 const { chromium } = require('playwright');
 (async () => {
@@ -8,7 +8,7 @@ const { chromium } = require('playwright');
   const src = path.resolve(process.argv[2] || path.join(dir, 'icon.svg'));
   const bg = process.argv[3] || '#0b1b2b';
   const ext = path.extname(src).slice(1).toLowerCase();
-  const mime = ext === 'svg' ? 'image/svg+xml' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const mime = { svg: 'image/svg+xml', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }[ext] || 'image/png';
   const data = `data:${mime};base64,${fs.readFileSync(src).toString('base64')}`;
   const b = await chromium.launch(); const p = await b.newPage();
   const shot = async (size, pad, round, file) => {
@@ -19,10 +19,11 @@ const { chromium } = require('playwright');
     await p.screenshot({ path: path.join(dir, file), omitBackground: true });
   };
   const own = process.argv[2]; // a supplied logo gets padding; the built-in icon is full-bleed already
-  await shot(192, own ? 20 : 0, 0, 'icon-192.png');
-  await shot(512, own ? 52 : 0, 0, 'icon-512.png');
-  await shot(512, own ? 110 : 40, 0, 'icon-maskable-512.png');
-  await shot(180, own ? 18 : 0, 0, 'apple-touch-icon.png');
+  await shot(192, own ? 6 : 0, 0, 'icon-192.png');
+  await shot(512, own ? 16 : 0, 0, 'icon-512.png');
+  await shot(512, own ? 70 : 40, 0, 'icon-maskable-512.png');
+  await shot(180, own ? 6 : 0, 0, 'apple-touch-icon.png');
+  await shot(64, own ? 2 : 0, 0, 'favicon-64.png');
   if (own && ext === 'svg') fs.copyFileSync(src, path.join(dir, 'icon.svg'));
   await b.close(); console.log('icons written to', dir);
 })();
