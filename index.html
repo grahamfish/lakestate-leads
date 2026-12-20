@@ -4,111 +4,100 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Lakestate Leads</title>
-<meta name="theme-color" content="#0b1b2b">
-<meta name="description" content="Import weekly call sheets, mark calls and flag good ones for callbacks.">
+<meta name="description" content="This week's calls, this week's texts, and your hot leads.">
+<meta name="theme-color" content="#1c2833">
 <link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon-64.png" type="image/png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Leads">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="icon" href="icons/favicon-64.png" type="image/png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800&display=swap">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <img src="icons/icon-192.png" alt="" width="38" height="38">
-    <div>
-      <h1>Lakestate Leads</h1>
-      <p class="sub" id="subline">Weekly call sheets &amp; callbacks</p>
-    </div>
-  </div>
-  <div class="top-actions">
-    <button class="sync off" id="syncPill" type="button" title="Phone ↔ computer sync"><i></i><span>Set up sync</span></button>
-    <button class="btn primary" id="importBtn" type="button">
-      <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 17v3h16v-3"/></svg>
-      Import<span class="lbl-long">&nbsp;call sheet</span>
-    </button>
-    <button class="btn ghost icon" id="menuBtn" type="button" aria-label="More options" aria-haspopup="true">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-    </button>
-    <div class="menu" id="menu" hidden>
-      <button type="button" data-act="sync">Phone ↔ computer sync…</button>
-      <button type="button" data-act="install">Install as an app…</button>
-      <hr>
-      <button type="button" data-act="export-view">Export current view (CSV)</button>
-      <button type="button" data-act="export-callbacks">Export callbacks (CSV)</button>
-      <hr>
-      <button type="button" data-act="backup">Download backup (JSON)</button>
-      <button type="button" data-act="restore">Restore from backup…</button>
-      <hr>
-      <button type="button" data-act="shortcuts">Keyboard shortcuts</button>
-      <button type="button" data-act="wipe" class="danger">Erase all data…</button>
-    </div>
-  </div>
-  <input type="file" id="fileInput" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.ods" multiple hidden>
-  <input type="file" id="restoreInput" accept=".json,application/json" hidden>
+<div class="sky" aria-hidden="true">
+  <div class="stars" id="stars"></div>
+  <div class="glow"></div>
+</div>
+<div class="sea" aria-hidden="true">
+  <svg class="wave w1" viewBox="0 0 2400 100" preserveAspectRatio="none"><path d="M0 50 Q300 10 600 50 T1200 50 T1800 50 T2400 50"/></svg>
+  <svg class="wave w2" viewBox="0 0 2400 100" preserveAspectRatio="none"><path d="M0 50 Q300 15 600 50 T1200 50 T1800 50 T2400 50"/></svg>
+  <svg class="wave w3" viewBox="0 0 2400 100" preserveAspectRatio="none"><path d="M0 50 Q300 20 600 50 T1200 50 T1800 50 T2400 50"/></svg>
+</div>
+
+<header class="top">
+  <button class="badge" id="logoBtn" type="button" aria-label="Settings and sync"><img src="icons/icon-192.png" alt=""></button>
+  <h1>Lakestate Leads</h1>
+  <p class="sub" id="subline">Calls · Texts · Hot leads</p>
 </header>
 
-<section class="stats" id="stats"></section>
-
-<nav class="tabs" role="tablist">
-  <button role="tab" class="tab active" data-tab="sheet" type="button">Call sheet <span class="count" id="cntSheet">0</span></button>
-  <button role="tab" class="tab" data-tab="callbacks" type="button">Callbacks <span class="count hot" id="cntCb">0</span></button>
-  <button role="tab" class="tab" data-tab="imports" type="button">Imports <span class="count" id="cntImp">0</span></button>
-</nav>
-
-<main id="main">
-  <!-- CALL SHEET -->
-  <section class="view" id="view-sheet">
-    <div class="filters">
-      <div class="search">
-        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
-        <input id="q" type="search" placeholder="Search name, company, phone, notes…  ( / )" autocomplete="off">
+<main>
+  <!-- CALLS -->
+  <section class="page" id="pg-call" data-kind="call">
+    <div class="phead"><h2>Calls this week</h2></div>
+    <div class="weeks" data-weeks></div>
+    <div class="stat" data-stats></div>
+    <div class="tools">
+      <div class="seg" data-seg>
+        <button type="button" data-f="all" class="on">All</button><button type="button" data-f="todo">To do</button><button type="button" data-f="done">Done</button>
       </div>
-      <select id="fWeek" aria-label="Week"></select>
-      <select id="fStatus" aria-label="Status">
-        <option value="">All statuses</option>
-        <option value="todo">Not called yet</option>
-        <option value="new">New</option>
-        <option value="noanswer">No answer</option>
-        <option value="vm">Left voicemail</option>
-        <option value="good">Good call</option>
-        <option value="notint">Not interested</option>
-        <option value="bad">Bad number</option>
-        <option value="dnc">Do not call</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="fFlag"> Flagged only</label>
+      <label class="find"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input type="search" data-q placeholder="Search" aria-label="Search calls"></label>
     </div>
-    <div class="list" id="sheetList"></div>
+    <div class="list" data-list></div>
   </section>
 
-  <!-- CALLBACKS -->
-  <section class="view" id="view-callbacks" hidden>
-    <div class="list" id="cbList"></div>
+  <!-- TEXTS -->
+  <section class="page" id="pg-text" data-kind="text" hidden>
+    <div class="phead"><h2>Texts this week</h2></div>
+    <div class="weeks" data-weeks></div>
+    <div class="stat" data-stats></div>
+    <div class="tmpl" data-tmpl></div>
+    <div class="tools">
+      <div class="seg" data-seg>
+        <button type="button" data-f="all" class="on">All</button><button type="button" data-f="todo">To do</button><button type="button" data-f="done">Done</button>
+      </div>
+      <label class="find"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input type="search" data-q placeholder="Search" aria-label="Search texts"></label>
+    </div>
+    <div class="list" data-list></div>
   </section>
 
-  <!-- IMPORTS -->
-  <section class="view" id="view-imports" hidden>
-    <div class="list" id="impList"></div>
+  <!-- HOT LEADS -->
+  <section class="page" id="pg-hot" data-kind="hot" hidden>
+    <div class="phead"><h2>Hot leads</h2><button class="addbtn" type="button" data-act="add-hot"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add</button></div>
+    <div class="stat" data-stats></div>
+    <div class="tools">
+      <label class="find wide"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input type="search" data-q placeholder="Search hot leads" aria-label="Search hot leads"></label>
+    </div>
+    <div class="list" data-list></div>
   </section>
 </main>
 
-<!-- Drop overlay -->
-<div class="drop" id="drop" hidden><div>Drop call sheet to import</div></div>
+<nav class="tabbar" role="tablist">
+  <button type="button" class="tab on" data-tab="call" role="tab">
+    <svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2"/></svg>
+    <span>Calls</span><b class="cnt" id="cnt-call"></b>
+  </button>
+  <button type="button" class="tab" data-tab="text" role="tab">
+    <svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>
+    <span>Texts</span><b class="cnt" id="cnt-text"></b>
+  </button>
+  <button type="button" class="tab" data-tab="hot" role="tab">
+    <svg viewBox="0 0 24 24"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/></svg>
+    <span>Hot leads</span><b class="cnt hot" id="cnt-hot"></b>
+  </button>
+</nav>
 
-<!-- Lead drawer -->
-<aside class="drawer" id="drawer" aria-hidden="true">
-  <div class="drawer-inner" id="drawerBody"></div>
-</aside>
+<input type="file" id="fileInput" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.ods" multiple hidden>
+<input type="file" id="restoreInput" accept=".json,application/json" hidden>
+
+<div class="drop" id="drop" hidden><div>Drop the sheet to add it</div></div>
 <div class="scrim" id="scrim" hidden></div>
-
-<!-- Modal (import mapping, dialogs) -->
-<div class="modal-wrap" id="modalWrap" hidden>
-  <div class="modal" id="modal" role="dialog" aria-modal="true"></div>
-</div>
-
+<aside class="sheet" id="sheet" aria-hidden="true"><div class="sheet-in" id="sheetBody"></div></aside>
+<div class="modal-wrap" id="modalWrap" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
 <div class="toast" id="toast" hidden></div>
 
 <script src="vendor/xlsx.full.min.js"></script>

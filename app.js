@@ -1,26 +1,37 @@
-/* Lakestate Leads — weekly call sheets + callback flags.
-   All data lives in this browser (localStorage). Use Backup/Restore to move it. */
+/* Lakestate Leads — this week's calls, this week's texts, and hot leads.
+   Data is kept on the device (localStorage) and synced through a private GitHub repo. */
 (function () {
   'use strict';
 
   const STORE_KEY = 'lakestate-leads-v1';
-  const PAGE = 200;
+  const PAGE = 150;
 
   const STATUSES = {
-    new:      { label: 'New',            short: 'New' },
-    noanswer: { label: 'No answer',      short: 'No ans' },
-    vm:       { label: 'Left voicemail', short: 'VM' },
-    good:     { label: 'Good call',      short: 'Good' },
-    notint:   { label: 'Not interested', short: 'Not int' },
-    bad:      { label: 'Bad number',     short: 'Bad #' },
-    dnc:      { label: 'Do not call',    short: 'DNC' },
+    new:      { label: 'To do' },
+    noanswer: { label: 'No answer',      short: 'No ans', tone: 'warn' },
+    vm:       { label: 'Voicemail',      short: 'VM',     tone: 'warn' },
+    good:     { label: 'Good call',      short: '✓ Good', tone: 'good' },
+    notint:   { label: 'Not interested', short: 'Not int', tone: 'bad' },
+    bad:      { label: 'Bad number',     short: 'Bad #',  tone: 'bad' },
+    dnc:      { label: 'Do not contact', short: 'DNC',    tone: 'bad' },
+    sent:     { label: 'Texted',         short: 'Sent',   tone: 'warn' },
+    replied:  { label: 'Replied',        short: 'Replied', tone: 'good' },
   };
-  const QUICK = ['noanswer', 'vm', 'notint', 'good'];
+  const QUICK = { call: ['noanswer', 'vm', 'notint', 'good'], text: ['sent', 'replied', 'notint'] };
+  const ALL_ST = { call: ['noanswer', 'vm', 'good', 'notint', 'bad', 'dnc'], text: ['sent', 'replied', 'notint', 'bad', 'dnc'] };
   const CLOSED = new Set(['notint', 'bad', 'dnc']);
+  const DEFAULT_TEMPLATE = 'Hi {first}, this is Graham with Lakestate. Do you have a minute this week to chat?';
 
   /* ---------- state ---------- */
   let db = load();
-  const ui = { tab: 'sheet', q: '', week: '', status: '', flagOnly: false, limit: PAGE, sel: null, openId: null };
+  const ui = {
+    tab: 'call',
+    week: { call: null, text: null },     // null = newest sheet
+    f: { call: 'all', text: 'all' },
+    q: { call: '', text: '', hot: '' },
+    limit: { call: PAGE, text: PAGE },
+    sel: null, openId: null, animate: true,
+  };
 
   function blank() { return { version: 1, leads: [], batches: [], tombstones: {} }; }
   function load() {
@@ -30,6 +41,7 @@
       const d = JSON.parse(raw);
       if (!d || !Array.isArray(d.leads)) return blank();
       d.batches = d.batches || [];
+      d.tombstones = d.tombstones || {};
       d.leads.forEach((l, i) => { if (l.ord == null) l.ord = i; });
       return d;
     } catch (e) { console.error(e); return blank(); }
@@ -39,21 +51,20 @@
     clearTimeout(saveTimer);
     const run = () => {
       try { localStorage.setItem(STORE_KEY, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v))); }
-      catch (e) {
-        console.error(e);
-        toast('Could not save — browser storage is full. Download a backup and delete old imports.');
-      }
+      catch (e) { console.error(e); toast('Could not save — this device is out of storage.'); }
     };
     if (now) run(); else saveTimer = setTimeout(run, 250);
     syncSchedule();
   }
-  window.addEventListener('beforeunload', () => save(true));
+  window.addEventListener('pagehide', () => save(true));
 
+  const listOf = (l) => l.list || 'call';
+  const kindOf = (b) => b.kind || 'call';
   const byId = new Map();
-  const byPhone = new Map();
+  const byPhone = new Map(); // "call:2185550101" -> lead
   function reindex() {
     byId.clear(); byPhone.clear();
-    for (const l of db.leads) { byId.set(l.id, l); if (l.phone) byPhone.set(l.phone, l); }
+    for (const l of db.leads) { byId.set(l.id, l); if (l.phone && listOf(l) !== 'manual') byPhone.set(listOf(l) + ':' + l.phone, l); }
   }
   reindex();
 
@@ -63,6 +74,7 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const nowISO = () => new Date().toISOString();
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   function normPhone(v) {
     let d = String(v == null ? '' : v).replace(/\.0+$/, '').replace(/[^\d]/g, '');
@@ -75,22 +87,30 @@
     if (d.length === 7) return `${d.slice(0, 3)}-${d.slice(3)}`;
     return d;
   }
-  const telHref = (d) => 'tel:' + (d.length === 10 ? '+1' + d : d);
+  const e164 = (d) => (d.length === 10 ? '+1' + d : d);
+  const telHref = (d) => 'tel:' + e164(d);
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  function smsHref(l, body) {
+    const n = e164(l.phone || '');
+    return body ? `sms:${n}${isIOS ? '&' : '?'}body=${encodeURIComponent(body)}` : `sms:${n}`;
+  }
+  function fillTemplate(t, l) {
+    const first = (l.name || '').trim().split(/\s+/)[0] || 'there';
+    return String(t || '').replace(/\{first\}/gi, first).replace(/\{name\}/gi, l.name || first).replace(/\{company\}/gi, l.company || '').replace(/\s+([,.!?])/g, '$1').trim();
+  }
 
   function startOfDay(d = new Date()) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
-  function mondayOf(d = new Date()) { const x = startOfDay(d); const dow = (x.getDay() + 6) % 7; x.setDate(x.getDate() - dow); return x; }
+  function mondayOf(d = new Date()) { const x = startOfDay(d); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x; }
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   function weekLabel(d) { const m = mondayOf(d); return `Week of ${MON[m.getMonth()]} ${m.getDate()}, ${m.getFullYear()}`; }
+  const shortWeek = (label) => String(label || '').replace(/^Week of /, '').replace(/, \d{4}/, '');
   function fmtTime(d) { let h = d.getHours(); const m = d.getMinutes(); const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12; return m ? `${h}:${String(m).padStart(2, '0')}${ap}` : `${h}${ap}`; }
   function fmtWhen(iso, withTime = true) {
     if (!iso) return '';
-    const d = new Date(iso); const t0 = startOfDay(); const dd = startOfDay(d);
-    const diff = Math.round((dd - t0) / 86400000);
+    const d = new Date(iso); const t0 = startOfDay(); const diff = Math.round((startOfDay(d) - t0) / 86400000);
     let day;
-    if (diff === 0) day = 'Today';
-    else if (diff === 1) day = 'Tomorrow';
-    else if (diff === -1) day = 'Yesterday';
+    if (diff === 0) day = 'Today'; else if (diff === 1) day = 'Tomorrow'; else if (diff === -1) day = 'Yesterday';
     else if (diff > 1 && diff < 7) day = DOW[d.getDay()];
     else day = `${DOW[d.getDay()]} ${MON[d.getMonth()]} ${d.getDate()}` + (d.getFullYear() !== t0.getFullYear() ? `, ${d.getFullYear()}` : '');
     return withTime ? `${day} ${fmtTime(d)}` : day;
@@ -101,7 +121,7 @@
     const d = new Date(iso); const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
   }
-  function fromLocalInput(v) { return v ? new Date(v).toISOString() : null; }
+  const fromLocalInput = (v) => (v ? new Date(v).toISOString() : null);
   function preset(kind) {
     const d = new Date();
     if (kind === '1h') { d.setMinutes(d.getMinutes() + 60, 0, 0); d.setMinutes(Math.ceil(d.getMinutes() / 15) * 15); return d; }
@@ -112,10 +132,10 @@
     if (kind === '2wk') { d.setDate(d.getDate() + 14); d.setHours(10, 0, 0, 0); return d; }
     return d;
   }
-  function cbBucket(l) {
+  function dueBucket(l) {
     if (!l.callbackAt) return 'nodate';
-    const t = new Date(l.callbackAt); const now = new Date(); const t0 = startOfDay(); const t1 = new Date(t0); t1.setDate(t1.getDate() + 1);
-    if (t < now) return 'overdue';
+    const t = new Date(l.callbackAt); const t1 = startOfDay(); t1.setDate(t1.getDate() + 1);
+    if (t < new Date()) return 'overdue';
     if (t < t1) return 'today';
     return 'upcoming';
   }
@@ -124,70 +144,103 @@
   function toast(msg, action) {
     const t = $('#toast');
     t.innerHTML = `<span>${esc(msg)}</span>` + (action ? `<button type="button">${esc(action.label)}</button>` : '');
-    t.hidden = false;
+    t.hidden = true; void t.offsetWidth; t.hidden = false;
     if (action) $('button', t).onclick = () => { t.hidden = true; action.fn(); };
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, action ? 7000 : 3500);
+    toastTimer = setTimeout(() => { t.hidden = true; }, action ? 6500 : 3200);
   }
 
-  /* ---------- lead mutations ---------- */
-  function touch(l) { l.updatedAt = nowISO(); }
-  function logEvent(l, text) { (l.history = l.history || []).unshift({ t: nowISO(), text }); if (l.history.length > 60) l.history.length = 60; }
-
-  function setStatus(l, status) {
-    const prev = l.status;
-    if (prev === status) return;
-    l.status = status;
-    if (status !== 'new') l.lastCalledAt = nowISO();
-    logEvent(l, `Marked ${STATUSES[status].label}`);
-    if (status === 'good' && !l.flagged) { flag(l, preset('tom').toISOString(), true); }
-    if (CLOSED.has(status) && l.flagged) { l.flagged = false; logEvent(l, 'Callback cleared'); }
-    touch(l); save(); render();
-  }
-  function flag(l, whenISO, silent) {
-    l.flagged = true;
-    l.callbackAt = whenISO || l.callbackAt || null;
-    logEvent(l, 'Flagged for callback' + (l.callbackAt ? ` — ${fmtWhen(l.callbackAt)}` : ''));
-    touch(l);
-    if (!silent) { save(); render(); }
-  }
-  function unflag(l, reason) {
-    l.flagged = false;
-    logEvent(l, reason || 'Callback cleared');
-    touch(l); save(); render();
-  }
-  function toggleFlag(l) {
-    if (l.flagged) {
-      const snap = { flagged: true, callbackAt: l.callbackAt };
-      unflag(l, 'Flag removed');
-      toast('Flag removed', { label: 'Undo', fn: () => { Object.assign(l, snap); l.history.shift(); save(); render(); } });
-    } else {
-      flag(l, preset('tom').toISOString());
-      toast(`Flagged ${l.name || fmtPhone(l.phone)} — callback tomorrow 10am`, { label: 'Change time', fn: () => openDrawer(l.id, true) });
+  // A little burst of orange stars, for good calls and new hot leads.
+  const STAR_SVG = '<svg viewBox="0 0 24 24"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/></svg>';
+  function burst(el) {
+    if (reduceMotion || !el || !el.getBoundingClientRect) return;
+    const r = el.getBoundingClientRect(); const x = r.left + r.width / 2; const y = r.top + r.height / 2;
+    for (let i = 0; i < 9; i++) {
+      const s = document.createElement('div'); s.className = 'spark'; s.innerHTML = STAR_SVG;
+      s.style.left = x + 'px'; s.style.top = y + 'px'; document.body.appendChild(s);
+      const a = (Math.PI * 2 * i) / 9 + Math.random() * 0.5; const dist = 40 + Math.random() * 46;
+      s.animate([{ transform: 'translate(0,0) scale(.4) rotate(0deg)', opacity: 1 },
+        { transform: `translate(${Math.cos(a) * dist}px,${Math.sin(a) * dist}px) scale(${0.6 + Math.random() * 0.8}) rotate(${Math.random() * 180}deg)`, opacity: 0 }],
+      { duration: 650 + Math.random() * 300, easing: 'cubic-bezier(.2,.8,.2,1)' }).onfinish = () => s.remove();
     }
   }
+  function bump(id) { const el = $(id); if (!el) return; el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump'); }
 
-  /* ---------- filtering ---------- */
+  // Numbers that count up instead of jumping.
+  function countTo(el, to) {
+    const from = Number(el.dataset.v || 0); el.dataset.v = to;
+    if (reduceMotion || from === to) { el.textContent = to.toLocaleString(); return; }
+    const t0 = performance.now(); const dur = 600;
+    const step = (t) => { const p = Math.min(1, (t - t0) / dur); const e = 1 - Math.pow(1 - p, 3); el.textContent = Math.round(from + (to - from) * e).toLocaleString(); if (p < 1) requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  }
+
+  /* ---------- lead changes ---------- */
+  function touch(l) { l.updatedAt = nowISO(); l._hay = null; }
+  function logEvent(l, text) { (l.history = l.history || []).unshift({ t: nowISO(), text }); if (l.history.length > 60) l.history.length = 60; }
+
+  function setStatus(l, status, srcEl) {
+    if (l.status === status) status = 'new';
+    l.status = status;
+    if (status !== 'new') l.lastCalledAt = nowISO();
+    logEvent(l, status === 'new' ? 'Moved back to To do' : `Marked ${STATUSES[status].label}`);
+    if (status === 'good' && !l.flagged) { makeHot(l, srcEl, true); toast(`${l.name || fmtPhone(l.phone)} is now a hot lead — follow up tomorrow 10am`, { label: 'Change', fn: () => openSheet(l.id, true) }); }
+    if (CLOSED.has(status) && l.flagged) { l.flagged = false; logEvent(l, 'Removed from hot leads'); }
+    touch(l); save(); renderAll();
+  }
+  function makeHot(l, srcEl, silent) {
+    l.flagged = true;
+    if (!l.callbackAt || new Date(l.callbackAt) < new Date()) l.callbackAt = preset('tom').toISOString();
+    logEvent(l, `Added to hot leads — follow up ${fmtWhen(l.callbackAt)}`);
+    touch(l); burst(srcEl); bump('#cnt-hot');
+    if (!silent) { save(); renderAll(); }
+  }
+  function toggleHot(l, srcEl) {
+    if (l.flagged) {
+      const snap = { flagged: true, callbackAt: l.callbackAt };
+      l.flagged = false; logEvent(l, 'Removed from hot leads'); touch(l); save(); renderAll();
+      toast('Removed from hot leads', { label: 'Undo', fn: () => { Object.assign(l, snap); l.history.shift(); touch(l); save(); renderAll(); } });
+    } else {
+      makeHot(l, srcEl);
+      toast(`${l.name || fmtPhone(l.phone)} added to hot leads`, { label: 'Add info', fn: () => openSheet(l.id, true) });
+    }
+  }
+  function markContacted(l) {
+    l.lastDialedAt = nowISO();
+    if (listOf(l) === 'text') {
+      logEvent(l, 'Opened text message');
+      if (l.status === 'new') { l.status = 'sent'; l.lastCalledAt = nowISO(); logEvent(l, 'Marked Texted'); }
+      touch(l); save(); setTimeout(renderAll, 400);
+    } else { logEvent(l, 'Dialed'); touch(l); save(); }
+  }
+
+  /* ---------- selecting what to show ---------- */
+  function batchesOf(kind) { return db.batches.filter((b) => kindOf(b) === kind); }
+  function currentBatch(kind) {
+    const list = batchesOf(kind);
+    if (!list.length) return null;
+    if (ui.week[kind] === 'all') return null;
+    return list.find((b) => b.id === ui.week[kind]) || list[list.length - 1];
+  }
   function matches(l, q) {
     if (!q) return true;
     const digits = q.replace(/\D/g, '');
     if (digits.length >= 3 && l.phone && l.phone.includes(digits)) return true;
-    const hay = (l._hay ||= [l.name, l.company, l.email, l.address, l.city, l.state, l.notes, l.sheetNotes, l.callbackNote,
+    const hay = (l._hay ||= [l.name, l.company, l.email, l.address, l.city, l.state, l.notes, l.info, l.sheetNotes, l.callbackNote,
       ...Object.values(l.extra || {})].join(' ').toLowerCase());
     return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
   }
-  function sheetLeads() {
-    const q = ui.q.trim();
-    return db.leads.filter((l) => {
-      if (ui.week && !(l.batches || []).includes(ui.week)) return false;
-      if (ui.status === 'todo') { if (l.status !== 'new') return false; }
-      else if (ui.status && l.status !== ui.status) return false;
-      if (ui.flagOnly && !l.flagged) return false;
-      return matches(l, q);
-    });
+  function weekLeads(kind) {
+    const b = currentBatch(kind);
+    return db.leads.filter((l) => listOf(l) === kind && (!b || (l.batches || []).includes(b.id)));
   }
-  function callbackLeads() {
-    return db.leads.filter((l) => l.flagged).sort((a, b) => {
+  function visibleLeads(kind) {
+    const q = ui.q[kind].trim(); const f = ui.f[kind];
+    return weekLeads(kind).filter((l) => (f === 'todo' ? (l.status || 'new') === 'new' : f === 'done' ? (l.status || 'new') !== 'new' : true) && matches(l, q));
+  }
+  function hotLeads() {
+    const q = ui.q.hot.trim();
+    return db.leads.filter((l) => l.flagged && matches(l, q)).sort((a, b) => {
       if (!a.callbackAt && !b.callbackAt) return (b.updatedAt || '').localeCompare(a.updatedAt || '');
       if (!a.callbackAt) return 1; if (!b.callbackAt) return -1;
       return a.callbackAt.localeCompare(b.callbackAt);
@@ -195,399 +248,435 @@
   }
 
   /* ---------- rendering ---------- */
-  function render() {
-    renderStats();
+  const ICON = {
+    phone: '<svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2"/></svg>',
+    chat: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>',
+    star: '<svg viewBox="0 0 24 24"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    up: '<svg viewBox="0 0 24 24"><path d="M12 19V7m0 0l-5 5m5-5l5 5M5 4h14"/></svg>',
+    x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  };
+  const page = (kind) => $('#pg-' + kind);
+
+  function renderAll() {
     renderCounts();
-    if (ui.tab === 'sheet') renderSheet();
-    if (ui.tab === 'callbacks') renderCallbacks();
-    if (ui.tab === 'imports') renderImports();
-    if (ui.openId) renderDrawer();
+    renderPage(ui.tab);
+    if (ui.openId) renderSheet();
+    ui.animate = false;
   }
 
   function renderCounts() {
-    $('#cntSheet').textContent = db.leads.length.toLocaleString();
-    const cbs = db.leads.filter((l) => l.flagged);
-    const due = cbs.filter((l) => { const b = cbBucket(l); return b === 'overdue' || b === 'today'; }).length;
-    const c = $('#cntCb'); c.textContent = due ? `${due} due` : cbs.length; c.classList.toggle('due', due > 0);
-    $('#cntImp').textContent = db.batches.length;
+    for (const kind of ['call', 'text']) {
+      const b = currentBatch(kind);
+      const todo = b ? db.leads.filter((l) => listOf(l) === kind && (l.batches || []).includes(b.id) && (l.status || 'new') === 'new').length : 0;
+      $('#cnt-' + kind).textContent = todo ? (todo > 99 ? '99+' : todo) : '';
+    }
+    const hot = db.leads.filter((l) => l.flagged);
+    const due = hot.filter((l) => ['overdue', 'today'].includes(dueBucket(l))).length;
+    $('#cnt-hot').textContent = due || (hot.length || '');
     document.title = due ? `(${due}) Lakestate Leads` : 'Lakestate Leads';
   }
 
-  function renderStats() {
-    const total = db.leads.length;
-    const t0 = startOfDay().toISOString();
-    const today = db.leads.filter((l) => l.lastCalledAt && l.lastCalledAt >= t0).length;
-    const goodToday = db.leads.filter((l) => (l.history || []).some((h) => h.t >= t0 && h.text === 'Marked Good call')).length;
-    const latest = db.batches[db.batches.length - 1];
-    let weekStat = '';
-    if (latest) {
-      const inWeek = db.leads.filter((l) => (l.batches || []).includes(latest.id));
-      const done = inWeek.filter((l) => l.status !== 'new').length;
-      const pct = inWeek.length ? Math.round((done / inWeek.length) * 100) : 0;
-      weekStat = `<div class="stat"><div class="k">This sheet</div><div class="v">${pct}%</div>
-        <div class="s">${done} of ${inWeek.length} worked · ${esc(latest.label)}</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+  function renderPage(kind) {
+    if (kind === 'hot') return renderHot();
+    const pg = page(kind);
+    renderWeeks(kind);
+    const all = weekLeads(kind);
+    const b = currentBatch(kind);
+    // stats
+    const done = all.filter((l) => (l.status || 'new') !== 'new').length;
+    const pos = all.filter((l) => l.status === (kind === 'call' ? 'good' : 'replied')).length;
+    const hot = all.filter((l) => l.flagged).length;
+    const st = $('[data-stats]', pg);
+    if (all.length) {
+      if (!st.firstChild) st.innerHTML = `<div><div class="k">${kind === 'call' ? 'Called' : 'Texted'}</div><div class="v"><span data-a></span><small style="font-size:14px;opacity:.7"> / <span data-t></span></small></div></div>
+        <div><div class="k">${kind === 'call' ? 'Good calls' : 'Replies'}</div><div class="v" data-b></div></div>
+        <div><div class="k">Hot</div><div class="v orange" data-c></div></div><div class="bar"><i></i></div>`;
+      countTo($('[data-a]', st), done);
+      $('[data-t]', st).textContent = all.length.toLocaleString();
+      countTo($('[data-b]', st), pos);
+      countTo($('[data-c]', st), hot);
+      requestAnimationFrame(() => { $('.bar i', st).style.width = (all.length ? Math.round((done / all.length) * 100) : 0) + '%'; });
+    } else st.innerHTML = '';
+    // message template (texts)
+    if (kind === 'text') renderTemplate(b);
+    // list
+    const list = $('[data-list]', pg);
+    $('.tools', pg).hidden = !batchesOf(kind).length;
+    if (!batchesOf(kind).length) {
+      list.innerHTML = kind === 'call'
+        ? emptyState(ICON.phone, 'No calls yet', 'Add this week\u2019s call sheet (CSV or Excel). Names, numbers and notes are picked up automatically.', 'Add call sheet')
+        : emptyState(ICON.chat, 'No texts yet', 'Add this week\u2019s text list (CSV or Excel). Write your message once, then tap Text on each person to send it.', 'Add text list');
+      return;
     }
-    const cbs = db.leads.filter((l) => l.flagged);
-    const overdue = cbs.filter((l) => cbBucket(l) === 'overdue').length;
-    const dueToday = cbs.filter((l) => cbBucket(l) === 'today').length;
-    $('#stats').innerHTML = `
-      ${weekStat}
-      <div class="stat"><div class="k">Calls today</div><div class="v">${today}</div><div class="s">${total.toLocaleString()} leads total</div></div>
-      <div class="stat good"><div class="k">Good calls today</div><div class="v">${goodToday}</div><div class="s">${db.leads.filter((l) => l.status === 'good').length} good all-time</div></div>
-      <div class="stat hot"><div class="k">Callbacks due today</div><div class="v">${dueToday}</div><div class="s">${cbs.length} flagged total</div></div>
-      <div class="stat ${overdue ? 'alert' : ''}"><div class="k">Overdue</div><div class="v">${overdue}</div><div class="s">${overdue ? 'Call these first' : 'All caught up'}</div></div>`;
-    $('#subline').textContent = latest ? `Latest: ${latest.label}` : 'Weekly call sheets & callbacks';
+    const leads = visibleLeads(kind);
+    if (!leads.length) {
+      list.innerHTML = `<div class="empty"><div class="ico">${ICON.star}</div><h3>${ui.f[kind] === 'todo' && !ui.q[kind] ? 'All done!' : 'Nothing here'}</h3><p>${ui.f[kind] === 'todo' && !ui.q[kind] ? 'Every number on this sheet has been worked. Nice.' : 'Try a different filter or search.'}</p></div>`;
+      return;
+    }
+    const shown = leads.slice(0, ui.limit[kind]);
+    list.innerHTML = shown.map((l, i) => rowHTML(l, i)).join('') +
+      (leads.length > shown.length ? `<div class="more"><button class="ghost" type="button" data-act="more">Show ${Math.min(PAGE, leads.length - shown.length)} more</button></div>` : '');
   }
 
-  function weekOptions() {
-    const sel = $('#fWeek');
-    const opts = ['<option value="">All weeks</option>']
-      .concat(db.batches.slice().reverse().map((b) => `<option value="${esc(b.id)}">${esc(b.label)}</option>`));
-    sel.innerHTML = opts.join('');
-    if (ui.week && !db.batches.some((b) => b.id === ui.week)) ui.week = '';
-    sel.value = ui.week;
+  function renderWeeks(kind) {
+    const pg = page(kind); const list = batchesOf(kind).slice().reverse();
+    const cur = currentBatch(kind);
+    const wk = $('[data-weeks]', pg);
+    wk.hidden = !list.length;
+    if (!list.length) { wk.innerHTML = ''; return; }
+    wk.innerHTML = `<button class="wk new" type="button" data-act="import">${ICON.plus}New week</button>` +
+      list.map((b, i) => `<button class="wk ${cur && cur.id === b.id ? 'on' : ''}" type="button" data-week="${esc(b.id)}">${i === 0 ? 'This week · ' : ''}${esc(shortWeek(b.label))}</button>`).join('') +
+      (list.length > 1 ? `<button class="wk ${!cur ? 'on' : ''}" type="button" data-week="all">All weeks</button>` : '');
+    const on = $('.wk.on', wk); if (on && ui.animate) on.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }
 
-  function rowHTML(l, i, opts = {}) {
+  function renderTemplate(b) {
+    const box = $('[data-tmpl]', page('text'));
+    if (!b) { box.innerHTML = ''; return; }
+    const ta = $('textarea', box);
+    if (ta && ta.dataset.batch === b.id) { if (document.activeElement !== ta) ta.value = b.template ?? DEFAULT_TEMPLATE; return; }
+    box.innerHTML = `<div class="h"><span>This week\u2019s message</span></div>
+      <textarea data-batch="${esc(b.id)}" rows="3" aria-label="Message template">${esc(b.template ?? DEFAULT_TEMPLATE)}</textarea>
+      <div class="hint">{first} becomes each person\u2019s first name. Tap <b>Text</b> on a person to open your messages with this filled in.</div>`;
+  }
+
+  function emptyState(icon, title, body, cta) {
+    return `<div class="empty"><div class="ico">${icon}</div><h3>${title}</h3><p>${body}</p><button class="cta" type="button" data-act="import">${ICON.up}${cta}</button></div>`;
+  }
+
+  function statusChip(l) {
     const st = l.status || 'new';
-    const quick = QUICK.map((s) => `<button type="button" class="q ${s} ${st === s ? 'on' : ''}" data-st="${s}" title="${STATUSES[s].label}">${s === 'good' ? '✓ ' : ''}${STATUSES[s].short}</button>`).join('');
+    if (st === 'new' || QUICK[listOf(l)]?.includes(st)) return '';
+    return `<span class="chip ${STATUSES[st].tone || ''}">${STATUSES[st].label}</span>`;
+  }
+  function hotChip(l) {
+    if (!l.flagged) return '';
+    const b = dueBucket(l);
+    return `<span class="chip ${b === 'overdue' ? 'overdue' : b === 'today' ? 'today' : 'hot'}">${ICON.star.replace('<svg', '<svg style="width:11px;height:11px;fill:currentColor;stroke:none"')}${l.callbackAt ? esc(fmtWhen(l.callbackAt)) : 'Hot'}</span>`;
+  }
+
+  function rowHTML(l, i) {
+    const kind = listOf(l); const st = l.status || 'new';
     const sub = [l.company && l.name ? l.company : '', [l.city, l.state].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
-    const meta = [];
-    if (st !== 'new' && !QUICK.includes(st)) meta.push(`<span class="chip ${st}">${STATUSES[st].label}</span>`);
-    if (l.flagged) {
-      const b = cbBucket(l);
-      meta.push(`<span class="chip ${b === 'overdue' ? 'overdue' : b === 'today' ? 'today' : 'flag'}">⚑ ${l.callbackAt ? esc(fmtWhen(l.callbackAt)) : 'Call back'}</span>`);
-    }
-    if (opts.showWeek) { const b = db.batches.find((x) => x.id === l.batches?.[l.batches.length - 1]); if (b) meta.push(`<span class="chip">${esc(b.label.replace('Week of ', ''))}</span>`); }
-    const note = l.callbackNote || l.notes || l.sheetNotes;
+    const action = !l.phone ? '<span class="chip">No number</span>'
+      : kind === 'text'
+        ? `<a class="act text" href="${esc(smsHref(l, fillTemplate(currentTemplate(l), l)))}" data-contact="1">${ICON.chat}Text</a>`
+        : `<a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}${esc(fmtPhone(l.phone))}</a>`;
+    const meta = [statusChip(l), hotChip(l)];
+    if (kind === 'text' && l.phone) meta.push(`<span>${esc(fmtPhone(l.phone))}</span>`);
+    const note = l.info || l.notes || l.callbackNote || l.sheetNotes;
     if (note) meta.push(`<span class="note">${esc(note)}</span>`);
-    return `<div class="row ${l.flagged ? 'flagged' : ''} ${CLOSED.has(st) ? 'done' : ''} ${ui.sel === l.id ? 'sel' : ''}" data-id="${esc(l.id)}">
-      <div class="idx">${i + 1}</div>
-      <div class="who"><b>${esc(l.name || l.company || 'Unknown')}</b><span>${esc(sub || (l.email || ''))}</span></div>
-      <div>${l.phone ? `<a class="phone" href="${telHref(l.phone)}" data-call="1"><svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2"/></svg>${esc(fmtPhone(l.phone))}</a>` : '<span class="chip">No phone</span>'}</div>
-      <div class="meta">${meta.join('')}</div>
-      <div class="quick">${quick}<button type="button" class="flagbtn ${l.flagged ? 'on' : ''}" data-flag="1" title="${l.flagged ? 'Remove callback flag' : 'Flag to call back'} (F)"><svg viewBox="0 0 24 24"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg></button></div>
+    const quick = QUICK[kind].map((s) => `<button type="button" class="q ${s} ${st === s ? 'on' : ''}" data-st="${s}">${STATUSES[s].short}</button>`).join('');
+    return `<div class="row ${ui.animate ? 'enter' : ''} ${st !== 'new' ? 'done' : ''} ${l.flagged ? 'hot' : ''} ${ui.sel === l.id ? 'sel' : ''}" data-id="${esc(l.id)}" style="--i:${i}">
+      <div class="who"><b>${esc(l.name || l.company || 'Unknown')}</b><span>${esc(sub || l.email || '')}</span></div>
+      <div>${action}</div>
+      <div class="meta">${meta.filter(Boolean).join('')}</div>
+      <div class="quick">${quick}<button type="button" class="star ${l.flagged ? 'on' : ''}" data-hot="1" aria-label="${l.flagged ? 'Remove from hot leads' : 'Make hot lead'}">${ICON.star}</button></div>
     </div>`;
   }
-
-  function emptyState(title, body, withBtn) {
-    return `<div class="empty"><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 17v3h16v-3"/></svg>
-      <h3>${title}</h3><p>${body}</p>${withBtn ? '<button class="btn primary" type="button" data-act="import">Import call sheet</button>' : ''}</div>`;
+  function currentTemplate(l) {
+    const b = db.batches.find((x) => x.id === (l.batches || [])[(l.batches || []).length - 1]);
+    return (b && b.template) ?? DEFAULT_TEMPLATE;
   }
 
-  let currentList = [];
-  function renderSheet() {
-    weekOptions();
-    const list = $('#sheetList');
-    if (!db.leads.length) {
-      currentList = [];
-      list.innerHTML = emptyState('Import your first call sheet',
-        'Drop a CSV or Excel file anywhere on this page (or tap Import). Columns like name, phone, company and notes are matched automatically. Each import becomes its own week.', true);
+  function renderHot() {
+    const pg = page('hot');
+    const all = db.leads.filter((l) => l.flagged);
+    const st = $('[data-stats]', pg);
+    if (all.length) {
+      if (!st.firstChild) st.innerHTML = `<div><div class="k">Hot leads</div><div class="v orange" data-a></div></div><div><div class="k">Due today</div><div class="v" data-b></div></div><div><div class="k">Overdue</div><div class="v" data-c></div></div>`;
+      countTo($('[data-a]', st), all.length);
+      countTo($('[data-b]', st), all.filter((l) => dueBucket(l) === 'today').length);
+      const od = all.filter((l) => dueBucket(l) === 'overdue').length;
+      countTo($('[data-c]', st), od); $('[data-c]', st).classList.toggle('red', od > 0);
+    } else st.innerHTML = '';
+    const list = $('[data-list]', pg);
+    $('.tools', pg).hidden = !all.length;
+    if (!all.length) {
+      list.innerHTML = `<div class="empty"><div class="ico">${ICON.star}</div><h3>No hot leads yet</h3>
+        <p>Add someone you\u2019re excited about, with everything you know about them. People you star on Calls or Texts show up here too.</p>
+        <button class="cta" type="button" data-act="add-hot">${ICON.plus}Add a hot lead</button></div>`;
       return;
     }
-    const leads = sheetLeads();
-    currentList = leads;
-    if (!leads.length) { list.innerHTML = emptyState('No leads match', 'Try clearing the search or filters.'); return; }
-    const shown = leads.slice(0, ui.limit);
-    list.innerHTML = shown.map((l, i) => rowHTML(l, i, { showWeek: !ui.week })).join('') +
-      (leads.length > shown.length ? `<div class="more"><button class="btn" type="button" data-act="more">Show more (${(leads.length - shown.length).toLocaleString()} left)</button></div>` : '');
-  }
-
-  function renderCallbacks() {
-    const list = $('#cbList');
-    const leads = callbackLeads();
-    currentList = leads;
-    if (!leads.length) {
-      list.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg><h3>No callbacks yet</h3>
-        <p>When a call goes well, hit <b>✓ Good</b> or the flag button on any lead. It lands here with a callback time so it doesn't slip through the cracks.</p></div>`;
-      return;
-    }
+    const leads = hotLeads();
+    if (!leads.length) { list.innerHTML = '<div class="empty"><h3>No matches</h3><p>Try a different search.</p></div>'; return; }
     const groups = { overdue: [], today: [], upcoming: [], nodate: [] };
-    leads.forEach((l) => groups[cbBucket(l)].push(l));
-    const names = { overdue: 'Overdue', today: 'Today', upcoming: 'Upcoming', nodate: 'No time set' };
+    leads.forEach((l) => groups[dueBucket(l)].push(l));
+    const names = { overdue: 'Overdue', today: 'Today', upcoming: 'Coming up', nodate: 'No follow-up set' };
     let html = ''; let i = 0;
     for (const k of Object.keys(groups)) {
       if (!groups[k].length) continue;
-      html += `<div class="group-h ${k}">${names[k]} · ${groups[k].length}<span class="line"></span></div>`;
-      html += groups[k].map((l) => rowHTML(l, i++, { showWeek: true })).join('');
+      html += `<div class="group-h ${k}">${names[k]} · ${groups[k].length}<span class="ln"></span></div>`;
+      html += groups[k].map((l) => hotCardHTML(l, i++)).join('');
     }
     list.innerHTML = html;
   }
-
-  function renderImports() {
-    const list = $('#impList');
-    currentList = [];
-    if (!db.batches.length) { list.innerHTML = emptyState('No imports yet', 'Each weekly call sheet you import shows up here.', true); return; }
-    list.innerHTML = db.batches.slice().reverse().map((b) => {
-      const leads = db.leads.filter((l) => (l.batches || []).includes(b.id));
-      const worked = leads.filter((l) => l.status !== 'new').length;
-      const good = leads.filter((l) => l.status === 'good').length;
-      const flagged = leads.filter((l) => l.flagged).length;
-      return `<div class="imp" data-batch="${esc(b.id)}">
-        <div><b>${esc(b.label)}</b>
-          <div class="s">${esc(b.fileName || '')} · imported ${esc(fmtStamp(b.importedAt))}</div>
-          <div class="s">${leads.length} leads · ${worked} worked · ${good} good · ${flagged} flagged${b.dupes ? ` · ${b.dupes} repeat numbers` : ''}</div></div>
-        <div class="acts">
-          <button class="btn sm" type="button" data-act="open-batch">Work this sheet</button>
-          <button class="btn sm" type="button" data-act="rename-batch">Rename</button>
-          <button class="btn sm danger" type="button" data-act="delete-batch">Delete</button>
-        </div></div>`;
-    }).join('');
+  function sourceText(l) {
+    const kind = listOf(l);
+    if (kind === 'manual') return 'Added by you' + (l.createdAt ? ` · ${MON[new Date(l.createdAt).getMonth()]} ${new Date(l.createdAt).getDate()}` : '');
+    const b = db.batches.find((x) => x.id === (l.batches || [])[(l.batches || []).length - 1]);
+    return `From ${kind === 'text' ? 'texts' : 'calls'}${b ? ' · ' + shortWeek(b.label) : ''}`;
+  }
+  function hotCardHTML(l, i) {
+    const info = l.info || l.callbackNote || l.notes || l.sheetNotes;
+    return `<div class="hc ${ui.animate ? 'enter' : ''} ${ui.sel === l.id ? 'sel' : ''}" data-id="${esc(l.id)}" style="--i:${i}">
+      <div class="hc-top"><div class="who"><b>${esc(l.name || l.company || 'Unnamed lead')}</b><span>${esc([l.name ? l.company : '', l.phone ? fmtPhone(l.phone) : ''].filter(Boolean).join(' · '))}</span></div>${hotChip(l) || ''}</div>
+      ${info ? `<p class="info">${esc(info)}</p>` : ''}
+      <div class="hc-acts">
+        ${l.phone ? `<a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}Call</a><a class="act text" href="${esc(smsHref(l))}" data-contact="1">${ICON.chat}Text</a>` : ''}
+        <button class="ghost" type="button" data-act="followed">Followed up</button>
+      </div>
+      <div class="src">${esc(sourceText(l))}</div>
+    </div>`;
   }
 
-  /* ---------- drawer ---------- */
-  function openDrawer(id, focusCb) {
+  /* ---------- lead sheet ---------- */
+  function openSheet(id, focusFollow) {
     ui.openId = id; ui.sel = id;
-    renderDrawer();
-    $('#drawer').classList.add('open'); $('#drawer').setAttribute('aria-hidden', 'false');
+    $('#toast').hidden = true;
+    renderSheet(true);
+    $('#sheet').classList.add('open'); $('#sheet').setAttribute('aria-hidden', 'false');
     $('#scrim').hidden = false;
-    if (focusCb) setTimeout(() => { const el = $('#cbWhen'); if (el) el.focus(); }, 220);
+    if (focusFollow) setTimeout(() => { const el = $('#fuWhen') || $('[data-field=info]'); el && el.focus(); }, 380);
   }
-  function closeDrawer() {
-    ui.openId = null;
-    $('#drawer').classList.remove('open'); $('#drawer').setAttribute('aria-hidden', 'true');
-    $('#scrim').hidden = true;
-    render();
-  }
-  function renderDrawer() {
+  function closeSheet() {
     const l = byId.get(ui.openId);
-    if (!l) { closeDrawer(); return; }
-    const body = $('#drawerBody');
-    // Don't clobber text the user is typing.
-    const active = document.activeElement;
-    if (active && body.contains(active) && (active.tagName === 'TEXTAREA' || active.type === 'text')) return;
-    const st = l.status || 'new';
-    const statusBtns = Object.keys(STATUSES).filter((s) => s !== 'new')
-      .map((s) => `<button type="button" class="q ${s} ${st === s ? 'on' : ''}" data-st="${s}">${STATUSES[s].label}</button>`).join('');
-    const kv = [['Company', l.company], ['Email', l.email ? `<a href="mailto:${esc(l.email)}">${esc(l.email)}</a>` : ''], ['Address', esc([l.address, l.city, l.state, l.zip].filter(Boolean).join(', '))]]
-      .concat(Object.entries(l.extra || {}).map(([k, v]) => [esc(k), esc(v)]))
-      .filter(([, v]) => v)
-      .map(([k, v]) => `<dt>${k === 'Company' ? 'Company' : k}</dt><dd>${k === 'Company' ? esc(v) : v}</dd>`).join('');
-    const weeks = (l.batches || []).map((id) => db.batches.find((b) => b.id === id)).filter(Boolean).map((b) => `<span class="chip">${esc(b.label)}</span>`).join(' ');
+    // A new hot lead left completely empty is thrown away.
+    if (l && listOf(l) === 'manual' && !l.name && !l.phone && !l.company && !l.info && !l.notes) {
+      db.leads = db.leads.filter((x) => x !== l); reindex(); save();
+    }
+    ui.openId = null;
+    $('#sheet').classList.remove('open'); $('#sheet').setAttribute('aria-hidden', 'true');
+    $('#scrim').hidden = true;
+    renderAll();
+  }
+  function renderSheet(force) {
+    const l = byId.get(ui.openId);
+    if (!l) { closeSheet(); return; }
+    const body = $('#sheetBody');
+    const a = document.activeElement;
+    if (!force && a && body.contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName)) return; // don't clobber typing
+    const kind = listOf(l); const st = l.status || 'new';
+    const extra = Object.entries(l.extra || {}).filter(([, v]) => v);
+    const addr = [l.address, l.city, l.state, l.zip].filter(Boolean).join(', ');
+    const weeks = (l.batches || []).map((id) => db.batches.find((b) => b.id === id)).filter(Boolean);
     body.innerHTML = `
-      <div class="d-head"><div><h2>${esc(l.name || l.company || 'Unknown')}</h2>${l.name && l.company ? `<div class="co">${esc(l.company)}</div>` : ''}</div>
-        <button class="btn ghost icon" type="button" data-act="close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-      ${l.phone ? `<a class="bigphone" href="${telHref(l.phone)}" data-call="1"><svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2"/></svg>${esc(fmtPhone(l.phone))}</a>` : ''}
-      <div class="d-sec"><h4>How did the call go?</h4><div class="status-grid">${statusBtns}</div></div>
+      <div class="s-head"><div><h2>${esc(l.name || l.company || (kind === 'manual' ? 'New hot lead' : 'Unknown'))}</h2>${l.name && l.company ? `<div class="co">${esc(l.company)}</div>` : ''}</div>
+        <button class="x" type="button" data-act="close" aria-label="Close">${ICON.x}</button></div>
+      ${l.phone ? `<div class="s-acts"><a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}Call</a>
+        <a class="act text" href="${esc(smsHref(l, kind === 'text' ? fillTemplate(currentTemplate(l), l) : ''))}" data-contact="1">${ICON.chat}Text</a></div>` : ''}
 
-      <div class="d-sec"><h4>Callback</h4>
-        <div class="cbbox ${l.flagged ? '' : 'off'}">
-          ${l.flagged ? `
-            <div class="cbrow"><input type="datetime-local" id="cbWhen" value="${toLocalInput(l.callbackAt)}">
-              <button class="btn sm" type="button" data-act="cb-done">✓ Called back</button>
-              <button class="btn sm ghost" type="button" data-act="cb-clear">Unflag</button></div>
-            <div class="presets">
-              <button class="q" type="button" data-preset="1h">In 1 hour</button>
-              <button class="q" type="button" data-preset="pm">3pm</button>
-              <button class="q" type="button" data-preset="tom">Tomorrow 10am</button>
-              <button class="q" type="button" data-preset="mon">Next Monday</button>
-              <button class="q" type="button" data-preset="wk">In 1 week</button>
-              <button class="q" type="button" data-preset="2wk">In 2 weeks</button>
-            </div>
-            <div style="margin-top:10px"><textarea id="cbNote" rows="2" placeholder="What to bring up on the callback…">${esc(l.callbackNote || '')}</textarea></div>`
-          : `<div class="cbrow"><span style="color:var(--muted);font-size:14px;flex:1">Not flagged.</span>
-              <button class="btn sm flag-on" type="button" data-act="cb-flag">⚑ Flag to call back</button></div>`}
-        </div></div>
+      <div class="sec"><div class="hotbox ${l.flagged ? 'on' : ''}">
+        <div class="hotrow"><span>${ICON.star.replace('<svg', '<svg style="color:var(--star);fill:var(--star);stroke:none;vertical-align:-3px"')} Hot lead</span>
+          <button class="sw ${l.flagged ? 'on' : ''}" type="button" data-act="hot" role="switch" aria-checked="${!!l.flagged}" aria-label="Hot lead"></button></div>
+        ${l.flagged ? `<div class="fu"><input type="datetime-local" id="fuWhen" value="${toLocalInput(l.callbackAt)}" aria-label="Follow up">
+          <div class="presets">${[['1h', 'In 1 hour'], ['pm', '3pm'], ['tom', 'Tomorrow'], ['mon', 'Next Monday'], ['wk', '1 week'], ['2wk', '2 weeks']].map(([k, t]) => `<button type="button" data-preset="${k}">${t}</button>`).join('')}</div></div>` : ''}
+      </div></div>
 
-      <div class="d-sec"><h4>Notes</h4><textarea id="leadNotes" rows="4" placeholder="Call notes…">${esc(l.notes || '')}</textarea>
-        ${l.sheetNotes ? `<div class="note-box"><b>From call sheet:</b> ${esc(l.sheetNotes)}</div>` : ''}</div>
+      ${kind !== 'manual' ? `<div class="sec"><h4>${kind === 'text' ? 'How did the text go?' : 'How did the call go?'}</h4>
+        <div class="stgrid">${ALL_ST[kind].map((s) => `<button type="button" class="q ${s} ${st === s ? 'on' : ''}" data-st="${s}">${STATUSES[s].label}</button>`).join('')}</div></div>` : ''}
 
-      ${kv ? `<div class="d-sec"><h4>Details</h4><dl class="kv">${kv}</dl></div>` : ''}
-      ${weeks ? `<div class="d-sec"><h4>On call sheets</h4>${weeks}</div>` : ''}
+      <div class="sec"><h4>About them</h4>
+        <div class="fld"><textarea data-field="info" rows="3" placeholder="What they need, budget, timing, family, anything worth remembering…">${esc(l.info || '')}</textarea></div>
+        <div class="fld"><label>Name</label><input data-field="name" value="${esc(l.name || '')}" autocomplete="off"></div>
+        <div class="fld"><label>Phone</label><input data-field="phone" type="tel" inputmode="tel" value="${esc(fmtPhone(l.phone || ''))}" autocomplete="off"></div>
+        <div class="fld"><label>Company</label><input data-field="company" value="${esc(l.company || '')}" autocomplete="off"></div>
+        <div class="fld"><label>Email</label><input data-field="email" type="email" inputmode="email" value="${esc(l.email || '')}" autocomplete="off" autocapitalize="off"></div>
+        <div class="fld"><label>Notes</label><textarea data-field="notes" rows="3" placeholder="Call notes…">${esc(l.notes || '')}</textarea></div>
+        ${l.sheetNotes ? `<div class="from"><b>From the sheet:</b> ${esc(l.sheetNotes)}</div>` : ''}
+      </div>
 
-      <div class="d-sec"><h4>History</h4>
-        ${(l.history || []).length ? `<ul class="hist">${l.history.slice(0, 40).map((h) => `<li><time>${esc(fmtStamp(h.t))}</time><span>${esc(h.text)}</span></li>`).join('')}</ul>` : '<div style="color:var(--muted);font-size:14px">Nothing yet.</div>'}</div>
-
-      <div class="d-foot"><button class="btn sm danger" type="button" data-act="delete-lead">Delete lead</button>
-        <button class="btn sm" type="button" data-act="close">Done</button></div>`;
+      ${addr || extra.length ? `<div class="sec"><h4>Details</h4><dl class="kv">${addr ? `<dt>Address</dt><dd>${esc(addr)}</dd>` : ''}${extra.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl></div>` : ''}
+      ${weeks.length ? `<div class="sec"><h4>On sheets</h4>${weeks.map((b) => `<span class="chip" style="margin:0 4px 4px 0">${kindOf(b) === 'text' ? 'Texts' : 'Calls'} · ${esc(shortWeek(b.label))}</span>`).join('')}</div>` : ''}
+      <div class="sec"><h4>History</h4>${(l.history || []).length ? `<ul class="hist">${l.history.slice(0, 30).map((h) => `<li><time>${esc(fmtStamp(h.t))}</time><span>${esc(h.text)}</span></li>`).join('')}</ul>` : '<div style="color:var(--muted);font-size:14px">Nothing yet.</div>'}</div>
+      <div class="s-foot"><button class="ghost danger" type="button" data-act="delete">Delete</button><button class="btn primary" type="button" data-act="close">Done</button></div>`;
   }
 
-  $('#drawer').addEventListener('click', (e) => {
+  const sheet = $('#sheet');
+  sheet.addEventListener('click', (e) => {
     const l = byId.get(ui.openId); if (!l) return;
     const t = e.target.closest('button, a'); if (!t) return;
-    if (t.dataset.call) { markDialed(l); return; }
-    if (t.dataset.st) { setStatus(l, t.dataset.st); if (t.dataset.st === 'good') toast('Good call — flagged for callback tomorrow 10am. Adjust below.'); return; }
-    if (t.dataset.preset) { l.callbackAt = preset(t.dataset.preset).toISOString(); logEvent(l, `Callback set — ${fmtWhen(l.callbackAt)}`); touch(l); save(); render(); return; }
+    if (t.dataset.contact) { markContacted(l); return; }
+    if (t.dataset.st) { setStatus(l, t.dataset.st, t); return; }
+    if (t.dataset.preset) { l.callbackAt = preset(t.dataset.preset).toISOString(); logEvent(l, `Follow-up set — ${fmtWhen(l.callbackAt)}`); touch(l); save(); renderAll(); return; }
     const act = t.dataset.act;
-    if (act === 'close') closeDrawer();
-    else if (act === 'cb-flag') { flag(l, preset('tom').toISOString()); setTimeout(() => $('#cbWhen')?.focus(), 30); }
-    else if (act === 'cb-clear') unflag(l, 'Flag removed');
-    else if (act === 'cb-done') { unflag(l, 'Called back'); l.lastCalledAt = nowISO(); save(); toast('Nice — callback done.'); render(); }
-    else if (act === 'delete-lead') confirmBox('Delete this lead?', `${esc(l.name || fmtPhone(l.phone))} will be removed for good.`, 'Delete', () => {
-      db.leads = db.leads.filter((x) => x !== l); reindex(); save(); closeDrawer(); toast('Lead deleted');
+    if (act === 'close') closeSheet();
+    else if (act === 'hot') { if (l.flagged) { l.flagged = false; logEvent(l, 'Removed from hot leads'); touch(l); save(); renderAll(); } else makeHot(l, t); }
+    else if (act === 'delete') confirmBox('Delete this lead?', `${esc(l.name || fmtPhone(l.phone) || 'This lead')} will be removed from every device.`, 'Delete', () => {
+      db.leads = db.leads.filter((x) => x !== l); reindex(); save(); ui.openId = null; closeSheet(); toast('Lead deleted');
     });
   });
-  $('#drawer').addEventListener('change', (e) => {
-    const l = byId.get(ui.openId); if (!l) return;
-    if (e.target.id === 'cbWhen') { l.callbackAt = fromLocalInput(e.target.value); logEvent(l, l.callbackAt ? `Callback set — ${fmtWhen(l.callbackAt)}` : 'Callback time cleared'); touch(l); save(); renderCounts(); renderStats(); }
-  });
-  $('#drawer').addEventListener('input', (e) => {
-    const l = byId.get(ui.openId); if (!l) return;
-    if (e.target.id === 'leadNotes') { l.notes = e.target.value; l._hay = null; touch(l); save(); }
-    if (e.target.id === 'cbNote') { l.callbackNote = e.target.value; l._hay = null; touch(l); save(); }
-  });
-  $('#drawer').addEventListener('focusout', (e) => {
-    if (e.target.tagName === 'TEXTAREA') setTimeout(() => { if (!$('#drawer').contains(document.activeElement)) renderLists(); }, 0);
-  });
-  $('#scrim').addEventListener('click', closeDrawer);
-
-  function renderLists() {
-    if (ui.tab === 'sheet') renderSheet();
-    if (ui.tab === 'callbacks') renderCallbacks();
-  }
-
-  function markDialed(l) {
-    l.lastDialedAt = nowISO();
-    logEvent(l, 'Dialed');
+  sheet.addEventListener('input', (e) => {
+    const l = byId.get(ui.openId); const f = e.target.dataset.field; if (!l || !f) return;
+    if (f === 'phone') l.phone = normPhone(e.target.value); else l[f] = e.target.value;
     touch(l); save();
+    if (f === 'name') { const h = $('.s-head h2', sheet); if (h) h.textContent = l.name || l.company || 'New hot lead'; }
+  });
+  sheet.addEventListener('change', (e) => {
+    const l = byId.get(ui.openId); if (!l) return;
+    if (e.target.id === 'fuWhen') { l.callbackAt = fromLocalInput(e.target.value); logEvent(l, l.callbackAt ? `Follow-up set — ${fmtWhen(l.callbackAt)}` : 'Follow-up cleared'); touch(l); save(); renderCounts(); }
+    if (e.target.dataset.field === 'phone') { e.target.value = fmtPhone(l.phone); reindex(); }
+  });
+  sheet.addEventListener('focusout', () => setTimeout(() => { if (!sheet.contains(document.activeElement)) renderPage(ui.tab); }, 0));
+  $('#scrim').addEventListener('click', closeSheet);
+
+  function addHotLead() {
+    const l = { id: uid(), ord: Date.now(), list: 'manual', name: '', phone: '', company: '', email: '', info: '', notes: '', status: 'new', flagged: true,
+      callbackAt: preset('tom').toISOString(), batches: [], history: [{ t: nowISO(), text: 'Added as a hot lead' }], createdAt: nowISO(), updatedAt: nowISO() };
+    db.leads.push(l); reindex(); save();
+    openSheet(l.id);
+    setTimeout(() => { const el = $('[data-field=name]', sheet); el && el.focus(); }, 380);
   }
 
-  /* ---------- list interactions ---------- */
-  function onListClick(e) {
+  /* ---------- page interactions ---------- */
+  function onPageClick(e) {
+    const kind = e.currentTarget.dataset.kind;
     const act = e.target.closest('[data-act]');
-    if (act && act.dataset.act === 'more') { ui.limit += PAGE; renderSheet(); return; }
-    if (act && act.dataset.act === 'import') { $('#fileInput').click(); return; }
-    const row = e.target.closest('.row'); if (!row) return;
-    const l = byId.get(row.dataset.id); if (!l) return;
+    if (act) {
+      const a = act.dataset.act;
+      if (a === 'import') { importKind = kind; $('#fileInput').click(); return; }
+      if (a === 'more') { ui.limit[kind] += PAGE; renderPage(kind); return; }
+      if (a === 'add-hot') { addHotLead(); return; }
+    }
+    const wk = e.target.closest('[data-week]');
+    if (wk) { ui.week[kind] = wk.dataset.week; ui.limit[kind] = PAGE; ui.animate = true; renderAll(); return; }
+    const seg = e.target.closest('[data-f]');
+    if (seg) { ui.f[kind] = seg.dataset.f; $$('[data-f]', e.currentTarget).forEach((b) => b.classList.toggle('on', b === seg)); ui.limit[kind] = PAGE; ui.animate = true; renderAll(); return; }
+    const card = e.target.closest('[data-id]'); if (!card) return;
+    const l = byId.get(card.dataset.id); if (!l) return;
     ui.sel = l.id;
-    if (e.target.closest('[data-call]')) { markDialed(l); return; }
-    const st = e.target.closest('[data-st]');
-    if (st) {
-      const s = st.dataset.st;
-      if (l.status === s) { setStatus(l, 'new'); return; }
-      const wasFlagged = l.flagged;
-      setStatus(l, s);
-      if (s === 'good' && !wasFlagged) toast(`Good call! ${l.name || fmtPhone(l.phone)} flagged for callback tomorrow 10am`, { label: 'Set time', fn: () => openDrawer(l.id, true) });
+    if (e.target.closest('[data-contact]')) { markContacted(l); return; }
+    const st = e.target.closest('[data-st]'); if (st) { setStatus(l, st.dataset.st, st); return; }
+    const hb = e.target.closest('[data-hot]');
+    if (hb) { hb.classList.add('pop'); toggleHot(l, hb); return; }
+    if (act && act.dataset.act === 'followed') {
+      logEvent(l, 'Followed up'); l.lastCalledAt = nowISO(); touch(l); save();
+      confirmBox('Followed up — what next?', `${esc(l.name || fmtPhone(l.phone))}`, 'Follow up again next week', () => {
+        l.callbackAt = preset('wk').toISOString(); logEvent(l, `Follow-up set — ${fmtWhen(l.callbackAt)}`); touch(l); save(); renderAll(); toast('Next follow-up in a week');
+      }, { label: 'No longer hot', fn: () => { l.flagged = false; logEvent(l, 'Removed from hot leads'); touch(l); save(); renderAll(); } });
       return;
     }
-    if (e.target.closest('[data-flag]')) { toggleFlag(l); return; }
-    openDrawer(l.id);
+    openSheet(l.id);
   }
-  $('#sheetList').addEventListener('click', onListClick);
-  $('#cbList').addEventListener('click', onListClick);
-
-  $('#impList').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-act]'); if (!btn) return;
-    if (btn.dataset.act === 'import') { $('#fileInput').click(); return; }
-    const id = btn.closest('[data-batch]')?.dataset.batch;
-    const b = db.batches.find((x) => x.id === id); if (!b) return;
-    if (btn.dataset.act === 'open-batch') { ui.week = b.id; ui.status = ''; ui.q = ''; $('#q').value = ''; $('#fStatus').value = ''; switchTab('sheet'); }
-    if (btn.dataset.act === 'rename-batch') promptBox('Rename import', b.label, (v) => { if (v.trim()) { b.label = v.trim(); b.updatedAt = nowISO(); save(); render(); } });
-    if (btn.dataset.act === 'delete-batch') {
-      const only = db.leads.filter((l) => (l.batches || []).length === 1 && l.batches[0] === b.id);
-      const keepers = only.filter((l) => l.flagged || l.status !== 'new' || l.notes).length;
-      confirmBox(`Delete “${esc(b.label)}”?`,
-        `Removes ${only.length} leads that only appear on this sheet.` + (keepers ? `<br><br><b>${keepers} of them have notes, a status or a callback flag</b> — those will be kept.` : ''),
-        'Delete import', () => {
-          const drop = new Set(only.filter((l) => !(l.flagged || l.status !== 'new' || l.notes)).map((l) => l.id));
-          db.leads = db.leads.filter((l) => !drop.has(l.id));
-          db.leads.forEach((l) => { if (l.batches) l.batches = l.batches.filter((x) => x !== b.id); });
-          db.batches = db.batches.filter((x) => x !== b);
-          if (ui.week === b.id) ui.week = '';
-          reindex(); save(); render(); toast(`Deleted ${drop.size} leads`);
-        });
-    }
+  $$('.page').forEach((pg) => {
+    pg.addEventListener('click', onPageClick);
+    const q = $('[data-q]', pg);
+    q.addEventListener('input', () => { ui.q[pg.dataset.kind] = q.value; if (ui.limit[pg.dataset.kind]) ui.limit[pg.dataset.kind] = PAGE; renderPage(pg.dataset.kind); });
   });
-
-  /* ---------- filters / tabs ---------- */
-  $('#q').addEventListener('input', (e) => { ui.q = e.target.value; ui.limit = PAGE; renderSheet(); });
-  $('#fWeek').addEventListener('change', (e) => { ui.week = e.target.value; ui.limit = PAGE; renderSheet(); });
-  $('#fStatus').addEventListener('change', (e) => { ui.status = e.target.value; ui.limit = PAGE; renderSheet(); });
-  $('#fFlag').addEventListener('change', (e) => { ui.flagOnly = e.target.checked; ui.limit = PAGE; renderSheet(); });
+  // Weekly text message template
+  page('text').addEventListener('input', (e) => {
+    if (!e.target.matches('[data-tmpl] textarea')) return;
+    const b = db.batches.find((x) => x.id === e.target.dataset.batch); if (!b) return;
+    b.template = e.target.value; b.updatedAt = nowISO(); save();
+  });
+  page('text').addEventListener('focusout', (e) => { if (e.target.matches('[data-tmpl] textarea')) renderPage('text'); });
 
   function switchTab(tab) {
-    ui.tab = tab;
-    $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === tab));
-    $$('.view').forEach((v) => { v.hidden = v.id !== 'view-' + tab; });
-    render();
+    if (ui.tab === tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    ui.tab = tab; ui.animate = true;
+    $$('.tab').forEach((t) => { t.classList.toggle('on', t.dataset.tab === tab); t.setAttribute('aria-selected', t.dataset.tab === tab); });
+    $$('.page').forEach((p) => { p.hidden = p.dataset.kind !== tab; });
+    window.scrollTo({ top: 0 });
+    renderAll();
   }
   $$('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
 
-  /* ---------- menu ---------- */
-  $('#menuBtn').addEventListener('click', (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; });
-  document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
-  $('#menu').addEventListener('click', (e) => {
-    const act = e.target.closest('[data-act]')?.dataset.act; if (!act) return;
-    $('#menu').hidden = true;
-    if (act === 'export-view') exportCSV(ui.tab === 'callbacks' ? callbackLeads() : sheetLeads(), 'lakestate-leads');
-    if (act === 'export-callbacks') exportCSV(callbackLeads(), 'lakestate-callbacks');
-    if (act === 'backup') download(`lakestate-leads-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v)), 'application/json');
-    if (act === 'restore') $('#restoreInput').click();
-    if (act === 'shortcuts') showShortcuts();
-    if (act === 'sync') showSyncSetup();
-    if (act === 'install') showInstall();
-    if (act === 'wipe') confirmBox('Erase everything?', 'All leads, imports, flags and notes will be deleted' + (sync.cfg ? ' on every synced device' : ' in this browser') + '. Download a backup first if you might want them.', 'Erase all', () => {
-      db = blank(); reindex(); save(true); ui.week = ''; render(); toast('All data erased');
+  /* ---------- modal helpers ---------- */
+  function openModal(html, cls = '') {
+    const m = $('#modal'); m.className = 'modal ' + cls; m.innerHTML = html; $('#modalWrap').hidden = false;
+    return m;
+  }
+  function closeModal() { $('#modalWrap').hidden = true; $('#modal').innerHTML = ''; }
+  $('#modalWrap').addEventListener('mousedown', (e) => { if (e.target.id === 'modalWrap') closeModal(); });
+  function confirmBox(title, html, okLabel, onOk, alt) {
+    const m = openModal(`<h2>${title}</h2><p class="lead">${html}</p><div class="mfoot"><button class="btn" type="button" data-x>Cancel</button>${alt ? `<button class="btn" type="button" data-alt>${esc(alt.label)}</button>` : ''}<button class="btn primary" type="button" data-ok>${esc(okLabel)}</button></div>`, 'small');
+    $('[data-x]', m).onclick = closeModal; $('[data-ok]', m).onclick = () => { closeModal(); onOk(); };
+    if (alt) $('[data-alt]', m).onclick = () => { closeModal(); alt.fn(); };
+  }
+  function promptBox(title, value, onOk) {
+    const m = openModal(`<h2>${esc(title)}</h2><div class="field" style="margin-top:12px"><input id="pv" value="${esc(value)}"></div><div class="mfoot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok>Save</button></div>`, 'small');
+    const go = () => { const v = $('#pv').value; closeModal(); onOk(v); };
+    $('[data-x]', m).onclick = closeModal; $('[data-ok]', m).onclick = go; $('#pv').onkeydown = (e) => { if (e.key === 'Enter') go(); };
+    setTimeout(() => $('#pv').focus(), 30);
+  }
+
+  /* ---------- settings (tap the logo) ---------- */
+  function showSettings() {
+    const kind = ui.tab;
+    const m = openModal(`<h2>Settings</h2><p class="lead" id="syncStatus">${esc(syncStatusText())}</p>
+      <div class="setlist">
+        <button type="button" data-s="sync">Phone ↔ computer sync<small>${sync.cfg ? 'Connected — tap to change' : 'Keep the same list on every device'}</small></button>
+        <button type="button" data-s="install">Install as an app<small>Home screen icon, full-screen, works offline</small></button>
+        ${kind !== 'hot' && currentBatch(kind) ? `<button type="button" data-s="rename">Rename this week<small>${esc(currentBatch(kind).label)}</small></button>
+        <button type="button" data-s="delweek">Delete this week\u2019s sheet<small>Keeps anyone with notes, a status or a hot star</small></button>` : ''}
+        <button type="button" data-s="export">Export ${kind === 'hot' ? 'hot leads' : kind === 'text' ? 'this week\u2019s texts' : 'this week\u2019s calls'} (CSV)<small>Open in Excel or Google Sheets</small></button>
+        <button type="button" data-s="backup">Download a backup<small>Everything, as one file</small></button>
+        <button type="button" data-s="restore">Restore from a backup</button>
+        <button type="button" data-s="wipe" class="danger">Erase everything</button>
+      </div>
+      <div class="mfoot"><button class="btn primary" type="button" data-x>Close</button></div>`, 'small');
+    $('[data-x]', m).onclick = closeModal;
+    m.addEventListener('click', (e) => {
+      const s = e.target.closest('[data-s]')?.dataset.s; if (!s) return;
+      if (s === 'sync') showSyncSetup();
+      if (s === 'install') { closeModal(); showInstall(); }
+      if (s === 'rename') { const b = currentBatch(kind); promptBox('Rename this week', b.label, (v) => { if (v.trim()) { b.label = v.trim(); b.updatedAt = nowISO(); save(); renderAll(); } }); }
+      if (s === 'delweek') deleteWeek(currentBatch(kind));
+      if (s === 'export') { closeModal(); exportCSV(kind === 'hot' ? hotLeads() : weekLeads(kind), kind === 'hot' ? 'hot-leads' : kind === 'text' ? 'texts' : 'calls'); }
+      if (s === 'backup') { closeModal(); download(`lakestate-leads-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v)), 'application/json'); }
+      if (s === 'restore') { closeModal(); $('#restoreInput').click(); }
+      if (s === 'wipe') confirmBox('Erase everything?', 'All calls, texts, hot leads and notes will be deleted' + (sync.cfg ? ' on every synced device' : ' on this device') + '. Download a backup first if you might want them.', 'Erase all', () => {
+        db = { ...blank(), tombstones: db.tombstones || {} }; reindex(); save(true); ui.week = { call: null, text: null }; ui.animate = true; renderAll(); toast('Everything erased');
+      });
     });
-  });
-  $('#importBtn').addEventListener('click', () => $('#fileInput').click());
-  $('#syncPill').addEventListener('click', () => (sync.cfg && sync.state !== 'error' ? syncNow().then(() => toast(sync.state === 'synced' ? 'Synced' : syncStatusText())) : showSyncSetup()));
+  }
+  $('#logoBtn').addEventListener('click', showSettings);
+
+  function deleteWeek(b) {
+    if (!b) return;
+    const only = db.leads.filter((l) => (l.batches || []).length === 1 && l.batches[0] === b.id);
+    const keep = only.filter((l) => l.flagged || (l.status || 'new') !== 'new' || l.notes || l.info);
+    confirmBox(`Delete \u201c${esc(b.label)}\u201d?`, `Removes ${only.length - keep.length} untouched ${kindOf(b) === 'text' ? 'texts' : 'calls'} from this sheet.` + (keep.length ? ` ${keep.length} people you\u2019ve worked are kept.` : ''), 'Delete sheet', () => {
+      const keepIds = new Set(keep.map((l) => l.id));
+      db.leads = db.leads.filter((l) => !(only.includes(l) && !keepIds.has(l.id)));
+      db.leads.forEach((l) => { if (l.batches) l.batches = l.batches.filter((x) => x !== b.id); });
+      db.batches = db.batches.filter((x) => x !== b);
+      ui.week[kindOf(b)] = null; ui.animate = true;
+      reindex(); save(); renderAll(); toast('Sheet deleted');
+    });
+  }
 
   async function download(name, text, type) {
-    const dl = window.claude?.use ? await window.claude.use('downloads').catch(() => null) : null;
-    if (dl) {
-      try { await dl.save({ filename: name, data: new Blob([text], { type }) }); } catch (e) { console.warn(e); toast('Download was cancelled or blocked'); }
-      return;
-    }
     const blob = new Blob([text], { type });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1500);
   }
   function csvCell(v) { const s = String(v == null ? '' : v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }
   function exportCSV(leads, base) {
     if (!leads.length) { toast('Nothing to export'); return; }
     const extraKeys = [...new Set(leads.flatMap((l) => Object.keys(l.extra || {})))];
-    const head = ['Name', 'Company', 'Phone', 'Email', 'Address', 'City', 'State', 'Zip', 'Status', 'Flagged', 'Callback', 'Callback note', 'Notes', 'Sheet notes', 'Weeks', 'Last called', ...extraKeys];
-    const rows = leads.map((l) => [l.name, l.company, fmtPhone(l.phone), l.email, l.address, l.city, l.state, l.zip, STATUSES[l.status || 'new'].label,
-      l.flagged ? 'Yes' : '', l.callbackAt ? new Date(l.callbackAt).toLocaleString() : '', l.callbackNote, l.notes, l.sheetNotes,
-      (l.batches || []).map((id) => db.batches.find((b) => b.id === id)?.label).filter(Boolean).join('; '),
-      l.lastCalledAt ? new Date(l.lastCalledAt).toLocaleString() : '', ...extraKeys.map((k) => (l.extra || {})[k])]);
-    download(`${base}-${new Date().toISOString().slice(0, 10)}.csv`, '\ufeff' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
-    toast(`Exported ${leads.length} leads`);
+    const head = ['Name', 'Company', 'Phone', 'Email', 'Address', 'City', 'State', 'Zip', 'List', 'Status', 'Hot', 'Follow up', 'About them', 'Notes', 'Sheet notes', 'Sheets', ...extraKeys];
+    const rows = leads.map((l) => [l.name, l.company, fmtPhone(l.phone), l.email, l.address, l.city, l.state, l.zip, listOf(l), STATUSES[l.status || 'new'].label,
+      l.flagged ? 'Yes' : '', l.callbackAt ? new Date(l.callbackAt).toLocaleString() : '', l.info, l.notes, l.sheetNotes,
+      (l.batches || []).map((id) => db.batches.find((b) => b.id === id)?.label).filter(Boolean).join('; '), ...extraKeys.map((k) => (l.extra || {})[k])]);
+    download(`lakestate-${base}-${new Date().toISOString().slice(0, 10)}.csv`, '\ufeff' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
+    toast(`Exported ${leads.length}`);
   }
-
   $('#restoreInput').addEventListener('change', async (e) => {
     const f = e.target.files[0]; e.target.value = ''; if (!f) return;
     try {
       const d = JSON.parse(await f.text());
       if (!d || !Array.isArray(d.leads)) throw new Error('Not a Lakestate Leads backup');
-      confirmBox('Restore this backup?', `${d.leads.length} leads and ${(d.batches || []).length} imports. This replaces what's here now.`, 'Restore', () => {
-        db = { version: 1, leads: d.leads, batches: d.batches || [], tombstones: db.tombstones || {} }; sync.base = new Set(); saveSyncMeta(); reindex(); save(true); render(); toast('Backup restored');
+      confirmBox('Restore this backup?', `${d.leads.length} people and ${(d.batches || []).length} sheets will be merged into this device${sync.cfg ? ' and synced' : ''}.`, 'Restore', () => {
+        const ids = new Set(d.leads.map((l) => l.id)); const bids = new Set((d.batches || []).map((b) => b.id));
+        db.leads = [...db.leads.filter((l) => !ids.has(l.id)), ...d.leads.map((l) => ({ ...l, updatedAt: nowISO() }))];
+        db.batches = [...db.batches.filter((b) => !bids.has(b.id)), ...(d.batches || []).map((b) => ({ ...b, updatedAt: nowISO() }))];
+        for (const id of [...ids, ...bids]) delete db.tombstones[id];
+        reindex(); save(true); ui.animate = true; renderAll(); toast('Backup restored');
       });
     } catch (err) { toast('Could not read that file: ' + err.message); }
   });
-
-  /* ---------- modal helpers ---------- */
-  function openModal(html, cls = '') {
-    const m = $('#modal'); m.className = 'modal ' + cls; m.innerHTML = html; $('#modalWrap').hidden = false;
-    setTimeout(() => { const f = $('[autofocus]', m) || $('input,select,button', m); f && f.focus(); }, 20);
-    return m;
-  }
-  function closeModal() { $('#modalWrap').hidden = true; $('#modal').innerHTML = ''; }
-  $('#modalWrap').addEventListener('mousedown', (e) => { if (e.target.id === 'modalWrap') closeModal(); });
-  function confirmBox(title, html, okLabel, onOk) {
-    const m = openModal(`<h2>${title}</h2><p class="lead">${html}</p><div class="modal-foot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok autofocus>${esc(okLabel)}</button></div>`, 'small');
-    $('[data-x]', m).onclick = closeModal; $('[data-ok]', m).onclick = () => { closeModal(); onOk(); };
-  }
-  function promptBox(title, value, onOk) {
-    const m = openModal(`<h2>${esc(title)}</h2><div class="field" style="margin-top:12px"><input id="pv" value="${esc(value)}" autofocus></div><div class="modal-foot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok>Save</button></div>`, 'small');
-    const go = () => { const v = $('#pv').value; closeModal(); onOk(v); };
-    $('[data-x]', m).onclick = closeModal; $('[data-ok]', m).onclick = go; $('#pv').onkeydown = (e) => { if (e.key === 'Enter') go(); };
-  }
-  function showShortcuts() {
-    const m = openModal(`<h2>Keyboard shortcuts</h2><p class="lead">Work a call sheet without touching the mouse.</p>
-      <div class="keys">
-        <kbd>J</kbd><span>Next lead</span><kbd>K</kbd><span>Previous lead</span>
-        <kbd>Enter</kbd><span>Open lead details</span>
-        <kbd>1</kbd><span>No answer</span><kbd>2</kbd><span>Left voicemail</span><kbd>3</kbd><span>Not interested</span>
-        <kbd>4</kbd><span>Good call (auto-flags a callback)</span>
-        <kbd>F</kbd><span>Flag / unflag for callback</span>
-        <kbd>/</kbd><span>Search</span><kbd>Esc</kbd><span>Close panel</span>
-        <kbd>G</kbd><span>Jump to Callbacks</span>
-      </div><div class="modal-foot"><button class="btn primary" type="button" data-x>Got it</button></div>`, 'small');
-    $('[data-x]', m).onclick = closeModal;
-  }
-
   /* ---------- import ---------- */
   const FIELDS = [
     ['phone', 'Phone', /^(phone|phone ?(number|#|1)?|primary phone|tel(ephone)?|cell|cell ?phone|mobile|mobile ?phone|number|contact ?(number|phone)|work ?phone|business ?phone|direct|ph|ph ?#)$/i, /(phone|cell|mobile|tel\b)/i],
@@ -657,87 +746,6 @@
     return map;
   }
 
-  let importQueue = [];
-  $('#fileInput').addEventListener('change', (e) => { const files = Array.from(e.target.files); e.target.value = ''; queueImports(files); });
-  function queueImports(files) {
-    importQueue = files.filter(Boolean);
-    nextImport();
-  }
-  async function nextImport() {
-    const file = importQueue.shift(); if (!file) return;
-    try {
-      const sheets = await readFile(file);
-      showMapping(file, sheets, 0);
-    } catch (err) {
-      console.error(err); toast(`Couldn't read ${file.name}: ${err.message}`); nextImport();
-    }
-  }
-
-  function showMapping(file, sheets, sheetIdx) {
-    const rows = sheets[sheetIdx].rows;
-    let h = findHeaderRow(rows);
-    let headers, data;
-    if (h >= 0) { headers = rows[h].map((c, i) => String(c).trim() || `Column ${i + 1}`); data = rows.slice(h + 1); }
-    else { const w = Math.max(...rows.slice(0, 50).map((r) => r.length)); headers = Array.from({ length: w }, (_, i) => `Column ${i + 1}`); data = rows; }
-    data = data.filter((r) => r.some((c) => String(c).trim()));
-    const width = Math.max(headers.length, ...data.slice(0, 50).map((r) => r.length));
-    while (headers.length < width) headers.push(`Column ${headers.length + 1}`);
-    const map = guessMapping(headers, data.slice(0, 50));
-
-    const latestLabels = new Set(db.batches.map((b) => b.label));
-    let label = weekLabel(new Date());
-    if (latestLabels.has(label)) { let n = 2; while (latestLabels.has(`${label} (${n})`)) n++; label = `${label} (${n})`; }
-
-    const opt = (sel) => `<option value="">— skip —</option>` + headers.map((hd, i) => `<option value="${i}" ${sel === i ? 'selected' : ''}>${esc(hd)}</option>`).join('');
-    const m = openModal(`
-      <h2>Import call sheet</h2>
-      <p class="lead">${esc(file.name)} · ${data.length.toLocaleString()} rows${sheets.length > 1 ? ` · sheet “${esc(sheets[sheetIdx].name)}”` : ''}. Check the columns below, then import.</p>
-      <div class="map-grid">
-        <div class="field" style="grid-column:1/-1"><label>Call sheet name</label><input id="impLabel" value="${esc(label)}"></div>
-        ${sheets.length > 1 ? `<div class="field" style="grid-column:1/-1"><label>Worksheet</label><select id="impSheet">${sheets.map((s, i) => `<option value="${i}" ${i === sheetIdx ? 'selected' : ''}>${esc(s.name)} (${s.rows.length} rows)</option>`).join('')}</select></div>` : ''}
-        ${FIELDS.map(([key, lbl]) => `<div class="field"><label>${lbl}${key === 'phone' ? ' *' : ''}</label><select data-map="${key}">${opt(map[key])}</select></div>`).join('')}
-      </div>
-      <div class="field"><label>Numbers already in your list</label>
-        <div class="radio">
-          <label><input type="radio" name="dupe" value="merge" checked> Add to this week, keep my status &amp; notes</label>
-          <label><input type="radio" name="dupe" value="skip"> Skip them</label>
-        </div></div>
-      <div class="field" style="margin-top:12px"><label>Preview</label><div class="preview" id="impPreview"></div></div>
-      <div class="note-box" id="impSummary"></div>
-      <div class="modal-foot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok>Import</button></div>`);
-
-    const readMap = () => { const mm = {}; $$('[data-map]', m).forEach((s) => { if (s.value !== '') mm[s.dataset.map] = +s.value; }); return mm; };
-    const refresh = () => {
-      const mm = readMap();
-      const recs = data.map((r) => toRecord(r, headers, mm));
-      const withPhone = recs.filter((r) => r.phone);
-      const seen = new Set(); let dup = 0, inFile = 0;
-      withPhone.forEach((r) => { if (seen.has(r.phone)) inFile++; else { seen.add(r.phone); if (byPhone.has(r.phone)) dup++; } });
-      const cols = ['name', 'company', 'phone', 'city', 'sheetNotes'];
-      $('#impPreview', m).innerHTML = `<table><thead><tr>${['Name', 'Company', 'Phone', 'City', 'Notes'].map((x) => `<th>${x}</th>`).join('')}</tr></thead><tbody>` +
-        recs.slice(0, 8).map((r) => `<tr>${cols.map((c) => `<td>${esc(c === 'phone' ? fmtPhone(r.phone) : r[c])}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
-      $('#impSummary', m).innerHTML = mm.phone == null
-        ? '<b>Pick the Phone column</b> to continue.'
-        : `<b>${seen.size.toLocaleString()}</b> unique numbers` +
-          (dup ? ` · <b>${dup}</b> already in your list` : '') +
-          (inFile ? ` · ${inFile} repeated in this file (merged)` : '') +
-          (recs.length - withPhone.length ? ` · ${recs.length - withPhone.length} rows with no phone (skipped)` : '');
-      $('[data-ok]', m).disabled = mm.phone == null || !seen.size;
-    };
-    $$('[data-map]', m).forEach((s) => s.addEventListener('change', refresh));
-    $('#impSheet', m)?.addEventListener('change', (e) => showMapping(file, sheets, +e.target.value));
-    $('[data-x]', m).onclick = () => { closeModal(); nextImport(); };
-    $('[data-ok]', m).onclick = () => {
-      const res = doImport(file.name, $('#impLabel', m).value.trim() || label, data, headers, readMap(), $('input[name=dupe]:checked', m).value);
-      closeModal();
-      ui.week = res.batchId; ui.status = ''; ui.q = ''; ui.flagOnly = false; ui.limit = PAGE;
-      $('#q').value = ''; $('#fStatus').value = ''; $('#fFlag').checked = false;
-      switchTab('sheet');
-      toast(`Imported ${res.added} new leads` + (res.merged ? ` · ${res.merged} repeats` : '') + (res.skipped ? ` · ${res.skipped} skipped` : ''));
-      nextImport();
-    };
-    refresh();
-  }
 
   function toRecord(row, headers, map) {
     const get = (k) => (map[k] != null ? String(row[map[k]] == null ? '' : row[map[k]]).trim() : '');
@@ -749,94 +757,165 @@
       city: get('city'), state: get('state'), zip: get('zip'), sheetNotes: get('sheetNotes'), extra };
   }
 
-  function doImport(fileName, label, data, headers, map, dupeMode) {
-    const batch = { id: uid(), label, fileName, importedAt: nowISO(), count: 0, dupes: 0 };
-    let added = 0, merged = 0, skipped = 0;
-    const seenHere = new Set();
-    let ord = db.leads.reduce((m, l) => Math.max(m, l.ord || 0), 0);
-    for (const row of data) {
-      const r = toRecord(row, headers, map);
-      if (!r.phone) continue;
-      const existing = byPhone.get(r.phone);
-      if (existing) {
-        if (seenHere.has(r.phone) || (existing.batches || []).includes(batch.id)) { mergeFields(existing, r); continue; }
-        if (dupeMode === 'skip') { skipped++; continue; }
-        mergeFields(existing, r);
-        existing.batches = [...(existing.batches || []), batch.id];
-        logEvent(existing, `Showed up again on ${label}`);
-        touch(existing); existing._hay = null;
-        merged++; batch.dupes++; seenHere.add(r.phone);
-        continue;
-      }
-      const lead = { id: uid(), ord: ++ord, ...r, status: 'new', flagged: false, callbackAt: null, callbackNote: '', notes: '', batches: [batch.id],
-        history: [{ t: nowISO(), text: `Imported from ${label}` }], createdAt: nowISO(), updatedAt: nowISO() };
-      db.leads.push(lead); byId.set(lead.id, lead); byPhone.set(lead.phone, lead); seenHere.add(r.phone);
-      added++;
-    }
-    batch.count = added + merged;
-    db.batches.push(batch);
-    save(true);
-    return { batchId: batch.id, added, merged, skipped };
-  }
   function mergeFields(l, r) {
     for (const k of ['name', 'company', 'email', 'address', 'city', 'state', 'zip']) if (!l[k] && r[k]) l[k] = r[k];
     if (r.sheetNotes && !(l.sheetNotes || '').includes(r.sheetNotes)) l.sheetNotes = l.sheetNotes ? `${l.sheetNotes} | ${r.sheetNotes}` : r.sheetNotes;
     l.extra = { ...(r.extra || {}), ...(l.extra || {}) };
   }
 
-  /* drag & drop */
+
+  let importKind = 'call';
+  let importQueue = [];
+  $('#fileInput').addEventListener('change', (e) => { const files = Array.from(e.target.files); e.target.value = ''; queueImports(files); });
+  function queueImports(files) { importQueue = files.filter(Boolean); nextImport(); }
+  async function nextImport() {
+    const file = importQueue.shift(); if (!file) return;
+    try { showMapping(file, await readFile(file), 0); }
+    catch (err) { console.error(err); toast(`Couldn't read ${file.name}: ${err.message}`); nextImport(); }
+  }
+
+  function showMapping(file, sheets, sheetIdx) {
+    const kind = importKind;
+    const rows = sheets[sheetIdx].rows;
+    const h = findHeaderRow(rows);
+    let headers, data;
+    if (h >= 0) { headers = rows[h].map((c, i) => String(c).trim() || `Column ${i + 1}`); data = rows.slice(h + 1); }
+    else { const w = Math.max(...rows.slice(0, 50).map((r) => r.length)); headers = Array.from({ length: w }, (_, i) => `Column ${i + 1}`); data = rows; }
+    data = data.filter((r) => r.some((c) => String(c).trim()));
+    const width = Math.max(headers.length, ...data.slice(0, 50).map((r) => r.length));
+    while (headers.length < width) headers.push(`Column ${headers.length + 1}`);
+    const map = guessMapping(headers, data.slice(0, 50));
+
+    const used = new Set(batchesOf(kind).map((b) => b.label));
+    let label = weekLabel(new Date());
+    if (used.has(label)) { let n = 2; while (used.has(`${label} (${n})`)) n++; label = `${label} (${n})`; }
+    const prevTemplate = (batchesOf('text').slice(-1)[0] || {}).template ?? DEFAULT_TEMPLATE;
+
+    const opt = (sel) => `<option value="">— skip —</option>` + headers.map((hd, i) => `<option value="${i}" ${sel === i ? 'selected' : ''}>${esc(hd)}</option>`).join('');
+    const m = openModal(`
+      <h2>Add ${kind === 'text' ? 'text list' : 'call sheet'}</h2>
+      <p class="lead">${esc(file.name)} · ${data.length.toLocaleString()} rows${sheets.length > 1 ? ` · tab \u201c${esc(sheets[sheetIdx].name)}\u201d` : ''}. Check the columns, then add it.</p>
+      <div class="mgrid">
+        <div class="field" style="grid-column:1/-1"><label>Week</label><input id="impLabel" value="${esc(label)}"></div>
+        ${kind === 'text' ? `<div class="field" style="grid-column:1/-1"><label>Message for this week ({first} = first name)</label><textarea id="impTmpl" rows="3">${esc(prevTemplate)}</textarea></div>` : ''}
+        ${sheets.length > 1 ? `<div class="field" style="grid-column:1/-1"><label>Tab</label><select id="impSheet">${sheets.map((s, i) => `<option value="${i}" ${i === sheetIdx ? 'selected' : ''}>${esc(s.name)} (${s.rows.length} rows)</option>`).join('')}</select></div>` : ''}
+        ${FIELDS.map(([key, lbl]) => `<div class="field"><label>${lbl}${key === 'phone' ? ' *' : ''}</label><select data-map="${key}">${opt(map[key])}</select></div>`).join('')}
+      </div>
+      <div class="field"><label>Numbers already on an earlier ${kind === 'text' ? 'text list' : 'call sheet'}</label>
+        <div class="radio"><label><input type="radio" name="dupe" value="merge" checked> Add them to this week (keeps their notes)</label>
+          <label><input type="radio" name="dupe" value="skip"> Skip them</label></div></div>
+      <div class="field" style="margin-top:12px"><label>Preview</label><div class="preview" id="impPreview"></div></div>
+      <div class="note-box" id="impSummary"></div>
+      <div class="mfoot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok>Add</button></div>`);
+
+    const readMap = () => { const mm = {}; $$('[data-map]', m).forEach((s) => { if (s.value !== '') mm[s.dataset.map] = +s.value; }); return mm; };
+    const refresh = () => {
+      const mm = readMap();
+      const recs = data.map((r) => toRecord(r, headers, mm));
+      const withPhone = recs.filter((r) => r.phone);
+      const seen = new Set(); let dup = 0, inFile = 0;
+      withPhone.forEach((r) => { if (seen.has(r.phone)) inFile++; else { seen.add(r.phone); if (byPhone.has(kind + ':' + r.phone)) dup++; } });
+      const cols = ['name', 'company', 'phone', 'city', 'sheetNotes'];
+      $('#impPreview', m).innerHTML = `<table><thead><tr>${['Name', 'Company', 'Phone', 'City', 'Notes'].map((x) => `<th>${x}</th>`).join('')}</tr></thead><tbody>` +
+        recs.slice(0, 8).map((r) => `<tr>${cols.map((c) => `<td>${esc(c === 'phone' ? fmtPhone(r.phone) : r[c])}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
+      $('#impSummary', m).innerHTML = mm.phone == null ? '<b>Pick the Phone column</b> to continue.'
+        : `<b>${seen.size.toLocaleString()}</b> numbers` + (dup ? ` · <b>${dup}</b> seen before` : '') + (inFile ? ` · ${inFile} repeats in this file (combined)` : '') +
+          (recs.length - withPhone.length ? ` · ${recs.length - withPhone.length} rows without a number (skipped)` : '');
+      $('[data-ok]', m).disabled = mm.phone == null || !seen.size;
+    };
+    $$('[data-map]', m).forEach((s) => s.addEventListener('change', refresh));
+    $('#impSheet', m)?.addEventListener('change', (e) => showMapping(file, sheets, +e.target.value));
+    $('[data-x]', m).onclick = () => { closeModal(); nextImport(); };
+    $('[data-ok]', m).onclick = () => {
+      const tmpl = kind === 'text' ? $('#impTmpl', m).value : undefined;
+      const wkLabel = $('#impLabel', m).value.trim() || label;
+      const res = doImport(kind, file.name, wkLabel, data, headers, readMap(), $('input[name=dupe]:checked', m).value, tmpl);
+      closeModal();
+      ui.week[kind] = res.batchId; ui.f[kind] = 'all'; ui.q[kind] = ''; ui.limit[kind] = PAGE;
+      const pg = page(kind); $('[data-q]', pg).value = ''; $$('[data-f]', pg).forEach((b) => b.classList.toggle('on', b.dataset.f === 'all'));
+      ui.tab = null; switchTab(kind);
+      toast(`Added ${res.added + res.merged} ${kind === 'text' ? 'texts' : 'calls'} for ${shortWeek(wkLabel)}` + (res.skipped ? ` · ${res.skipped} skipped` : ''));
+      nextImport();
+    };
+    refresh();
+  }
+
+  function doImport(kind, fileName, label, data, headers, map, dupeMode, template) {
+    const batch = { id: uid(), kind, label, fileName, importedAt: nowISO(), updatedAt: nowISO(), count: 0, dupes: 0 };
+    if (kind === 'text') batch.template = template ?? DEFAULT_TEMPLATE;
+    let added = 0, merged = 0, skipped = 0;
+    const seenHere = new Set();
+    let ord = db.leads.reduce((mx, l) => Math.max(mx, l.ord || 0), 0);
+    for (const row of data) {
+      const r = toRecord(row, headers, map);
+      if (!r.phone) continue;
+      const existing = byPhone.get(kind + ':' + r.phone);
+      if (existing) {
+        if (seenHere.has(r.phone)) { mergeFields(existing, r); continue; }
+        if (dupeMode === 'skip') { skipped++; continue; }
+        mergeFields(existing, r);
+        existing.batches = [...(existing.batches || []), batch.id];
+        existing.ord = ++ord;
+        if (!existing.flagged && !CLOSED.has(existing.status)) existing.status = 'new'; // fresh week, fresh attempt
+        logEvent(existing, `On ${label} again`);
+        touch(existing); merged++; batch.dupes++; seenHere.add(r.phone);
+        continue;
+      }
+      const lead = { id: uid(), ord: ++ord, list: kind, ...r, status: 'new', flagged: false, callbackAt: null, callbackNote: '', notes: '', info: '', batches: [batch.id],
+        history: [{ t: nowISO(), text: `Added from ${label}` }], createdAt: nowISO(), updatedAt: nowISO() };
+      db.leads.push(lead); byId.set(lead.id, lead); byPhone.set(kind + ':' + lead.phone, lead); seenHere.add(r.phone);
+      added++;
+    }
+    batch.count = added + merged;
+    db.batches.push(batch);
+    db.leads.sort((a, b) => (a.ord || 0) - (b.ord || 0));
+    save(true);
+    return { batchId: batch.id, added, merged, skipped };
+  }
+
+  /* drag & drop a sheet onto the Calls or Texts page */
   let dragDepth = 0;
-  window.addEventListener('dragenter', (e) => { if (e.dataTransfer?.types?.includes('Files')) { dragDepth++; $('#drop').hidden = false; e.preventDefault(); } });
+  const canDrop = () => ui.tab === 'call' || ui.tab === 'text';
+  window.addEventListener('dragenter', (e) => { if (canDrop() && e.dataTransfer?.types?.includes('Files')) { dragDepth++; $('#drop').hidden = false; e.preventDefault(); } });
   window.addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
   window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('#drop').hidden = true; });
   window.addEventListener('drop', (e) => {
     if (!e.dataTransfer?.files?.length) return;
     e.preventDefault(); dragDepth = 0; $('#drop').hidden = true;
-    queueImports(Array.from(e.dataTransfer.files));
+    if (!canDrop()) return;
+    importKind = ui.tab; queueImports(Array.from(e.dataTransfer.files));
   });
 
-  /* ---------- keyboard ---------- */
+  /* keyboard: j/k move, 1-4 statuses, h hot, enter open, / search */
+  document.addEventListener('pointerdown', () => document.body.classList.remove('kbd'));
   document.addEventListener('keydown', (e) => {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
     if (e.key === 'Escape') {
       if (!$('#modalWrap').hidden) { closeModal(); return; }
-      if (ui.openId) { closeDrawer(); return; }
+      if (ui.openId) { closeSheet(); return; }
       if (typing) document.activeElement.blur();
       return;
     }
-    if (typing || e.metaKey || e.ctrlKey || e.altKey || !$('#modalWrap').hidden) return;
-    if (e.key === '/') { e.preventDefault(); switchTab('sheet'); $('#q').focus(); return; }
-    if (e.key === 'g') { switchTab('callbacks'); return; }
-    if (e.key === '?') { showShortcuts(); return; }
-    const list = currentList;
+    if (typing || e.metaKey || e.ctrlKey || e.altKey || !$('#modalWrap').hidden || ui.openId) return;
+    document.body.classList.add('kbd');
+    if (e.key === '/') { e.preventDefault(); $('[data-q]', page(ui.tab)).focus(); return; }
+    const list = ui.tab === 'hot' ? hotLeads() : visibleLeads(ui.tab).slice(0, ui.limit[ui.tab]);
     if (!list.length) return;
     let idx = list.findIndex((l) => l.id === ui.sel);
     const cur = idx >= 0 ? list[idx] : null;
     const move = (d) => {
       idx = Math.max(0, Math.min(list.length - 1, (idx < 0 ? (d > 0 ? -1 : 0) : idx) + d));
-      if (ui.tab === 'sheet' && idx >= ui.limit) { ui.limit += PAGE; }
-      ui.sel = list[idx].id;
-      if (ui.openId) ui.openId = ui.sel;
-      render();
-      document.querySelector(`.row[data-id="${CSS.escape(ui.sel)}"]`)?.scrollIntoView({ block: 'nearest' });
+      ui.sel = list[idx].id; renderPage(ui.tab);
+      document.querySelector(`[data-id="${CSS.escape(ui.sel)}"]`)?.scrollIntoView({ block: 'nearest' });
     };
     if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); return; }
     if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); return; }
     if (!cur) return;
-    if (e.key === 'Enter') { openDrawer(cur.id); return; }
-    if (e.key === 'f') { toggleFlag(cur); return; }
-    const sk = { 1: 'noanswer', 2: 'vm', 3: 'notint', 4: 'good' }[e.key];
-    if (sk) {
-      const wasFlagged = cur.flagged;
-      setStatus(cur, cur.status === sk ? 'new' : sk);
-      if (sk === 'good' && !wasFlagged && cur.flagged) toast(`Good call! Flagged for callback tomorrow 10am`, { label: 'Set time', fn: () => openDrawer(cur.id, true) });
-    }
+    if (e.key === 'Enter') { openSheet(cur.id); return; }
+    if (e.key === 'h' || e.key === 'f') { toggleHot(cur, document.querySelector(`[data-id="${CSS.escape(cur.id)}"] [data-hot]`)); return; }
+    const kind = listOf(cur); const sk = (QUICK[kind] || [])[Number(e.key) - 1];
+    if (sk) setStatus(cur, sk, document.querySelector(`[data-id="${CSS.escape(cur.id)}"] [data-st="${sk}"]`));
   });
-
-  // Refresh "due" counts every minute so overdue callbacks surface on their own.
-  setInterval(() => { renderCounts(); renderStats(); if (ui.tab === 'callbacks' && !ui.openId) renderCallbacks(); }, 60000);
-  // Keep tabs in sync if the app is open in two windows.
-  window.addEventListener('storage', (e) => { if (e.key === STORE_KEY) { db = load(); reindex(); render(); } });
 
   /* ---------- sync via a private GitHub repo ----------
      The whole list lives in one JSON file (leads.json) in a private repo of yours.
@@ -965,7 +1044,7 @@
         const before = stable({ l: db.leads, b: db.batches });
         db.leads = merged.leads; db.batches = merged.batches; db.tombstones = merged.tombstones;
         reindex();
-        if (stable({ l: db.leads, b: db.batches }) !== before) render();
+        if (stable({ l: db.leads, b: db.batches }) !== before) renderAll();
         const remoteSame = remote.data && stable({ l: remote.data.leads, b: remote.data.batches, t: remote.data.tombstones || {} }) === stable({ l: merged.leads, b: merged.batches, t: merged.tombstones });
         if (!remoteSame) {
           const payload = JSON.stringify({ ...merged, savedAt: nowISO() }, (k, v) => (k === '_hay' ? undefined : v));
@@ -997,12 +1076,9 @@
 
   function setSyncState(st) {
     sync.state = st;
-    const el = $('#syncPill'); if (!el) return;
-    const labels = { off: 'Set up sync', pending: 'Saving…', syncing: 'Syncing…', synced: 'Synced', offline: 'Offline', error: 'Sync problem' };
-    el.className = 'sync ' + st;
-    $('span', el).textContent = labels[st] || 'Sync';
-    el.title = st === 'synced' && sync.lastAt ? `Last synced ${fmtWhen(sync.lastAt)}` : (sync.error || 'Phone ↔ computer sync');
     const m = $('#syncStatus'); if (m) m.textContent = syncStatusText();
+    if (st === 'error' && sync.error && sync.error !== sync.shownError) { sync.shownError = sync.error; toast('Sync problem — tap the logo to fix it'); }
+    if (st === 'synced') sync.shownError = '';
   }
   function syncStatusText() {
     if (!sync.cfg) return 'Not set up on this device.';
@@ -1022,13 +1098,13 @@
         <li>Create a token at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Fine-grained tokens</a>: Repository access → <i>Only select repositories</i> → that repo. Permissions → <b>Contents: Read and write</b>. Pick a long expiration.</li>
         <li>Paste it below. Do the same on your phone and computer (same repo, same or separate tokens).</li>
       </ol>`}
-      <div class="map-grid">
+      <div class="mgrid">
         <div class="field"><label>GitHub username</label><input id="sOwner" value="${esc(c.owner)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
         <div class="field"><label>Private repo</label><input id="sRepo" value="${esc(c.repo)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
         <div class="field" style="grid-column:1/-1"><label>Token</label><input id="sToken" type="password" value="${esc(c.token)}" placeholder="github_pat_…" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
       </div>
       <p class="fine">Your leads are stored in <code>leads.json</code> in that private repo, which only you can see. The token stays on this device.</p>
-      <div class="modal-foot">
+      <div class="mfoot">
         ${sync.cfg ? '<button class="btn danger" type="button" data-off>Disconnect this device</button>' : ''}
         <button class="btn" type="button" data-x>Close</button>
         <button class="btn primary" type="button" data-ok>${sync.cfg ? 'Save & sync now' : 'Connect'}</button>
@@ -1078,10 +1154,27 @@
            <li><b>Computer (Chrome or Edge):</b> click the install icon at the right end of the address bar, or ⋮ → <b>Install Lakestate Leads</b>.</li>
            <li><b>Mac Safari:</b> File → <b>Add to Dock</b>.</li></ol>`}
       <p class="fine">It opens full-screen with its own icon and works offline. Set up sync on each device to share the same list.</p>
-      <div class="modal-foot"><button class="btn primary" type="button" data-x>Got it</button></div>`, 'small');
+      <div class="mfoot"><button class="btn primary" type="button" data-x>Got it</button></div>`, 'small');
     $('[data-x]', m).onclick = closeModal;
   }
+
+  /* ---------- sky ---------- */
+  (function makeStars() {
+    const box = $('#stars'); if (!box) return;
+    let html = '';
+    const n = window.innerWidth < 600 ? 45 : 90;
+    for (let i = 0; i < n; i++) {
+      const big = Math.random() < 0.12;
+      html += `<i class="${big ? 'big' : ''}" style="left:${(Math.random() * 100).toFixed(2)}%;top:${(Math.pow(Math.random(), 1.4) * 100).toFixed(2)}%;--d:${(2.5 + Math.random() * 4).toFixed(1)}s;--dl:${(-Math.random() * 6).toFixed(1)}s"></i>`;
+    }
+    box.innerHTML = html;
+  })();
+
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch((e) => console.warn('sw', e));
 
-  render();
+  // Keep due counts fresh, and follow edits made in another tab.
+  setInterval(() => { renderCounts(); if (ui.tab === 'hot' && !ui.openId) renderHot(); }, 60000);
+  window.addEventListener('storage', (e) => { if (e.key === STORE_KEY) { db = load(); reindex(); renderAll(); } });
+
+  renderAll();
 })();

@@ -1,13 +1,13 @@
 {
   "name": "Lakestate Leads",
   "short_name": "Leads",
-  "description": "Import weekly call sheets, mark calls and flag good ones for callbacks.",
+  "description": "This week's calls, this week's texts, and your hot leads.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0b1b2b",
-  "theme_color": "#0b1b2b",
+  "background_color": "#1c2833",
+  "theme_color": "#1c2833",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },

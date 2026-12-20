@@ -1,9 +1,18 @@
 # Lakestate Leads
 
-A call-sheet app you can install on your phone and computer. It works offline and syncs through a private GitHub repo.
+https://grahamfish.github.io/lakestate-leads/
+
+A phone and computer app with three pages:
+
+1. **Calls**: this week's call sheet. Tap a number to dial, then mark the call: *No answer*, *VM*, *Not interested* or *✓ Good*. Good calls become hot leads.
+2. **Texts**: this week's text list. Write the week's message once (`{first}` becomes each person's first name), then tap **Text** on each person to open your messages app with it filled in. Mark *Replied* or *Not interested*, and star anyone worth chasing.
+3. **Hot leads**: people you add yourself (**+ Add**) plus anyone you starred on Calls or Texts. Write down what you know about each one and set a follow-up time. They're grouped into Overdue, Today and Coming up.
+
+Each page has a **New week** button for adding that week's CSV or Excel sheet. Columns like name, phone, company and notes are picked up automatically.
+
+**Tap the logo** to open settings: phone ↔ computer sync, installing the app, renaming or deleting a week, CSV export, and backups.
 
 ## Install
-Open https://grahamfish.github.io/lakestate-leads/ (once GitHub Pages is on), then:
 - **iPhone:** in Safari, tap Share → **Add to Home Screen**.
 - **Android:** in Chrome, tap ⋮ → **Install app**.
 - **Computer:** in Chrome or Edge, click the install icon in the address bar. On a Mac, Safari → File → **Add to Dock**.
@@ -11,25 +20,14 @@ Open https://grahamfish.github.io/lakestate-leads/ (once GitHub Pages is on), th
 ## Sync (one-time setup on each device)
 1. Create a **private** repo, e.g. `lakestate-leads-data`.
 2. Create a fine-grained token (GitHub → Settings → Developer settings → Fine-grained tokens) with access to **only that repo** and **Contents: Read and write**.
-3. In the app, tap **Set up sync** and enter your username, the repo and the token.
+3. In the app, tap the logo → **Phone ↔ computer sync** and enter your username, the repo and the token.
 
-The list is stored as `leads.json` in that repo. Each device keeps an offline copy and syncs when the app opens, every minute, and after changes. When two devices change the same lead, the newer edit wins. Deleted leads stay deleted everywhere.
+The list is stored as `leads.json` in that private repo. Each device keeps an offline copy and syncs when the app opens, every minute, and after changes. When two devices change the same person, the newer edit wins.
 
-## Your logo
-Run `node tools/make-icons.js path/to/logo.png` to rebuild every icon size from your logo, then bump `VERSION` in `sw.js`.
+## Keyboard (computer)
+`J`/`K` move between people · `1`–`4` mark the call or text · `H` toggles hot · `Enter` opens details · `/` searches
 
-## Weekly flow
-1. **Import call sheet**: drop a CSV or Excel file on the page. The app matches the name, phone, company, notes and other columns for you, and you can fix any it gets wrong. Each import becomes its own week.
-2. **Work the sheet**: tap the phone number to dial it, then mark how the call went: *No answer*, *VM*, *Not interested* or *✓ Good*.
-3. **Flag callbacks**: *✓ Good* flags the lead for a callback tomorrow at 10am. The ⚑ button flags any lead. Open a lead to change the time (in 1 hour, 3pm, next Monday and so on) and add a note for the callback.
-4. **Callbacks tab**: shows flagged leads grouped into Overdue, Today and Upcoming. Hit *Called back* when you've done it.
+## Logo
+Run `node tools/make-icons.js path/to/logo.png '#ffffff'` to rebuild the icons, then bump `VERSION` in `sw.js`.
 
-If a number from an earlier week shows up again, it's merged into the existing lead, so you keep its status, notes and flag.
-
-## Keyboard
-`J`/`K` move between leads · `1` no answer · `2` voicemail · `3` not interested · `4` good · `F` flag · `Enter` open · `/` search · `G` callbacks
-
-## Your data
-Without sync, your data stays in that one browser. With sync, the private repo also keeps every version of the list, so you can roll back. **⋮ → Download backup** saves a copy as a file. **Export CSV** gives you the callbacks or the current view as a spreadsheet.
-
-Spreadsheet parsing uses SheetJS (`vendor/`, Apache-2.0).
+Spreadsheet reading uses SheetJS (`vendor/`, Apache-2.0).
