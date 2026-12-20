@@ -296,3 +296,11 @@ code{background:#efe9df;padding:1px 5px;border-radius:5px;font-size:12.5px}
 .clientbox small{font-weight:600;color:var(--muted);font-size:12px}
 .clientbox .sw.on{background:var(--sea)}
 .tab span{white-space:nowrap}
+
+/* do-not list */
+.chip.dncchip{background:#f6e1dc;color:#9b3424}
+.dncwarn{margin:0 0 14px;padding:10px 12px;border-radius:12px;background:#f6e1dc;color:#9b3424;font-weight:700;font-size:14px}
+.dncbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.dncbtns .btn{flex:1;min-width:140px}
+.okmsg{margin:10px 0 0;padding:10px 12px;border-radius:12px;background:#e3ece8;color:#2f4a44;font-size:14px}
+#dncBox{width:100%;margin-top:12px}

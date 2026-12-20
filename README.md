@@ -9,6 +9,8 @@ A phone and computer app with three pages:
 3. **Hot leads**: people you add yourself (**+ Add**) plus anyone you starred on Calls or Texts. Write down what you know about each one and set a follow-up time. They're grouped into Overdue, Today and Coming up.
 4. **Clients**: everyone who signed. Tap **+ Add** to add one, or open any lead and switch on **Client**. Each client keeps their phone, email, website, address and what you do for them, with Call, Text, Email and Site buttons. A sheet you import later skips any number that's already a client.
 
+**Do-not list** (tap the logo, then **Do-not list**): paste numbers or upload a file (text, CSV or Excel) of numbers you never want to call or text. They're left out of every sheet you import or paste, and anyone you mark *Do not contact* is added automatically. The list syncs between devices and is kept when you erase everything.
+
 Each page has a **New week** button for adding that week's CSV or Excel sheet. Columns like name, phone, company and notes are picked up automatically.
 
 **Tap the logo** to open settings: phone ↔ computer sync, installing the app, renaming or deleting a week, CSV export, and backups.

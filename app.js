@@ -33,7 +33,7 @@
     sel: null, openId: null, animate: true,
   };
 
-  function blank() { return { version: 1, leads: [], batches: [], tombstones: {} }; }
+  function blank() { return { version: 1, leads: [], batches: [], tombstones: {}, dnc: {} }; }
   function load() {
     try {
       const raw = localStorage.getItem(STORE_KEY);
@@ -42,6 +42,7 @@
       if (!d || !Array.isArray(d.leads)) return blank();
       d.batches = d.batches || [];
       d.tombstones = d.tombstones || {};
+      d.dnc = d.dnc || {};
       d.leads.forEach((l, i) => { if (l.ord == null) l.ord = i; });
       return d;
     } catch (e) { console.error(e); return blank(); }
@@ -50,7 +51,7 @@
   function save(now) {
     clearTimeout(saveTimer);
     const run = () => {
-      try { localStorage.setItem(STORE_KEY, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v))); }
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(db, (k, v) => (k === '_hay' || k === '_prevStatus' ? undefined : v))); }
       catch (e) { console.error(e); toast('Could not save — this device is out of storage.'); }
     };
     if (now) run(); else saveTimer = setTimeout(run, 250);
@@ -179,13 +180,45 @@
   function touch(l) { l.updatedAt = nowISO(); l._hay = null; }
   function logEvent(l, text) { (l.history = l.history || []).unshift({ t: nowISO(), text }); if (l.history.length > 60) l.history.length = 60; }
 
+  /* ---------- do-not list ----------
+     db.dnc maps a 10-digit number to [time, 1] (on the list) or [time, 0] (taken off).
+     Keeping the time on removals lets devices agree when they sync. */
+  function onDnc(phone) { const e = phone && db.dnc[phone]; return !!(e && e[1] === 1); }
+  function dncCount() { let n = 0; for (const k in db.dnc) if (db.dnc[k][1] === 1) n++; return n; }
+  function dncSet(phones, on) {
+    const t = nowISO(); let changed = 0;
+    for (const p of phones) { if (!p || p.length !== 10) continue; if (onDnc(p) === !!on) continue; db.dnc[p] = [t, on ? 1 : 0]; changed++; }
+    return changed;
+  }
+  function phonesIn(text) {
+    const out = new Set();
+    for (const m of String(text).matchAll(/(?:\+?1[\s.-]*)?\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}/g)) { const d = normPhone(m[0]); if (d.length === 10) out.add(d); }
+    return out;
+  }
+  // People on Calls/Texts whose number is on the list: untouched ones go, worked ones stay.
+  function sweepDnc() {
+    let removed = 0, kept = 0;
+    db.leads = db.leads.filter((l) => {
+      if (!onDnc(l.phone) || l.client || listOf(l) === 'manual') return true;
+      const untouched = !l.flagged && (l.status || 'new') === 'new' && !l.notes && !l.info;
+      if (untouched) { removed++; return false; }
+      kept++; return true;
+    });
+    if (removed) reindex();
+    return { removed, kept };
+  }
+
   function setStatus(l, status, srcEl) {
     if (l.status === status) status = 'new';
+    l._prevStatus = l.status;
     l.status = status;
     if (status !== 'new') l.lastCalledAt = nowISO();
     logEvent(l, status === 'new' ? 'Moved back to To do' : `Marked ${STATUSES[status].label}`);
     if (status === 'good' && !l.flagged) { makeHot(l, srcEl, true); toast(`${l.name || fmtPhone(l.phone)} is now a hot lead — follow up tomorrow 10am`, { label: 'Change', fn: () => openSheet(l.id, true) }); }
     if (CLOSED.has(status) && l.flagged) { l.flagged = false; logEvent(l, 'Removed from hot leads'); }
+    const was = l._prevStatus; l._prevStatus = undefined;
+    if (l.phone && status === 'dnc') { if (dncSet([l.phone], true)) logEvent(l, 'Added to do-not list'); }
+    else if (l.phone && was === 'dnc' && onDnc(l.phone)) { dncSet([l.phone], false); logEvent(l, 'Taken off do-not list'); }
     touch(l); save(); renderAll();
   }
   function makeHot(l, srcEl, silent) {
@@ -387,7 +420,7 @@
       : kind === 'text'
         ? `<a class="act text" href="${esc(smsHref(l, fillTemplate(currentTemplate(l), l)))}" data-contact="1">${ICON.chat}Text</a>`
         : `<a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}${esc(fmtPhone(l.phone))}</a>`;
-    const meta = [l.client ? '<span class="chip client">Client</span>' : '', statusChip(l), hotChip(l)];
+    const meta = [l.client ? '<span class="chip client">Client</span>' : '', onDnc(l.phone) && l.status !== 'dnc' ? '<span class="chip dncchip">Do-not list</span>' : '', statusChip(l), hotChip(l)];
     if (kind === 'text' && l.phone) meta.push(`<span>${esc(fmtPhone(l.phone))}</span>`);
     const note = l.info || l.notes || l.callbackNote || l.sheetNotes;
     if (note) meta.push(`<span class="note">${esc(note)}</span>`);
@@ -542,6 +575,7 @@
       ${l.phone ? `<div class="s-acts"><a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}Call</a>
         <a class="act text" href="${esc(smsHref(l, kind === 'text' && !l.client ? fillTemplate(currentTemplate(l), l) : ''))}" data-contact="1">${ICON.chat}Text</a>${l.email ? `<a class="act mail" href="mailto:${esc(l.email)}" data-mail="1">${ICON.mail}Email</a>` : ''}</div>` : (l.email ? `<div class="s-acts"><a class="act mail" href="mailto:${esc(l.email)}" data-mail="1">${ICON.mail}Email</a></div>` : '')}
 
+      ${onDnc(l.phone) ? `<div class="dncwarn">This number is on your do-not list.</div>` : ''}
       <div class="sec"><div class="clientbox ${l.client ? 'on' : ''}"><div class="hotrow"><span>${ICON.users.replace('<svg', '<svg style="width:18px;height:18px;vertical-align:-3px"')} Client${l.client && l.clientSince ? ` <small>since ${esc(fmtStamp(l.clientSince).split(' · ')[0].split(',')[0])}</small>` : ''}</span>
           <button class="sw ${l.client ? 'on' : ''}" type="button" data-act="client" role="switch" aria-checked="${!!l.client}" aria-label="Client"></button></div></div></div>
 
@@ -693,9 +727,10 @@
     $('[data-ok]', m).onclick = () => {
       const recs = read().filter((r) => r.r).map((r) => r.r);
       const { b } = targetBatch(kind);
-      let added = 0, again = 0; const seen = new Set();
+      let added = 0, again = 0, blocked = 0; const seen = new Set();
       for (const r of recs) {
         if (seen.has(r.phone)) continue; seen.add(r.phone);
+        if (onDnc(r.phone)) { blocked++; continue; }
         const ex = byPhone.get(kind + ':' + r.phone);
         if (ex) {
           mergeFields(ex, { ...r, extra: {} });
@@ -716,7 +751,7 @@
       ui.week[kind] = b.id; ui.f[kind] = 'all'; ui.animate = true;
       $$('[data-f]', page(kind)).forEach((x) => x.classList.toggle('on', x.dataset.f === 'all'));
       save(); renderAll();
-      toast(`Added ${added} ${kind === 'text' ? 'text' : 'call'}${added === 1 ? '' : 's'}` + (again ? ` · ${again} already on an earlier week` : ''));
+      toast(`Added ${added} ${kind === 'text' ? 'text' : 'call'}${added === 1 ? '' : 's'}` + (again ? ` · ${again} already on an earlier week` : '') + (blocked ? ` · ${blocked} on your do-not list left out` : ''));
     };
     setTimeout(() => box.focus(), 50);
   }
@@ -805,6 +840,7 @@
       <div class="setlist">
         <button type="button" data-s="sync">Phone ↔ computer sync<small>${sync.cfg ? 'Connected — tap to change' : 'Keep the same list on every device'}</small></button>
         <button type="button" data-s="install">Install as an app<small>Home screen icon, full-screen, works offline</small></button>
+        <button type="button" data-s="dnc">Do-not list<small>${dncCount() ? dncCount().toLocaleString() + ' numbers \u2014 never added to Calls or Texts' : 'Numbers that never go on Calls or Texts'}</small></button>
         ${(kind === 'call' || kind === 'text') && currentBatch(kind) ? `<button type="button" data-s="rename">Rename this week<small>${esc(currentBatch(kind).label)}</small></button>
         <button type="button" data-s="delweek">Delete this week\u2019s sheet<small>Keeps anyone with notes, a status or a hot star</small></button>` : ''}
         <button type="button" data-s="export">Export ${kind === 'client' ? 'clients' : kind === 'hot' ? 'hot leads' : kind === 'text' ? 'this week\u2019s texts' : 'this week\u2019s calls'} (CSV)<small>Open in Excel or Google Sheets</small></button>
@@ -818,17 +854,68 @@
       const s = e.target.closest('[data-s]')?.dataset.s; if (!s) return;
       if (s === 'sync') showSyncSetup();
       if (s === 'install') { closeModal(); showInstall(); }
+      if (s === 'dnc') showDnc();
       if (s === 'rename') { const b = currentBatch(kind); promptBox('Rename this week', b.label, (v) => { if (v.trim()) { b.label = v.trim(); b.updatedAt = nowISO(); save(); renderAll(); } }); }
       if (s === 'delweek') deleteWeek(currentBatch(kind));
       if (s === 'export') { closeModal(); exportCSV(kind === 'client' ? clientLeads() : kind === 'hot' ? hotLeads() : weekLeads(kind), kind === 'client' ? 'clients' : kind === 'hot' ? 'hot-leads' : kind === 'text' ? 'texts' : 'calls'); }
       if (s === 'backup') { closeModal(); download(`lakestate-leads-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v)), 'application/json'); }
       if (s === 'restore') { closeModal(); $('#restoreInput').click(); }
-      if (s === 'wipe') confirmBox('Erase everything?', 'All calls, texts, hot leads, clients and notes will be deleted' + (sync.cfg ? ' on every synced device' : ' on this device') + '. Download a backup first if you might want them.', 'Erase all', () => {
-        db = { ...blank(), tombstones: db.tombstones || {} }; reindex(); save(true); ui.week = { call: null, text: null }; ui.animate = true; renderAll(); toast('Everything erased');
+      if (s === 'wipe') confirmBox('Erase everything?', 'All calls, texts, hot leads, clients and notes will be deleted (your do-not list is kept)' + (sync.cfg ? ' on every synced device' : ' on this device') + '. Download a backup first if you might want them.', 'Erase all', () => {
+        db = { ...blank(), tombstones: db.tombstones || {}, dnc: db.dnc || {} }; reindex(); save(true); ui.week = { call: null, text: null }; ui.animate = true; renderAll(); toast('Everything erased');
       });
     });
   }
   $('#logoBtn').addEventListener('click', showSettings);
+
+  function showDnc(msg) {
+    const n = dncCount();
+    const m = openModal(`<h2>Do-not list</h2>
+      <p class="lead"><b>${n.toLocaleString()}</b> number${n === 1 ? '' : 's'}. They\u2019re left out of every sheet you import or paste, and anyone you mark \u201cDo not contact\u201d is added automatically.</p>
+      ${msg ? `<p class="okmsg">${msg}</p>` : ''}
+      <div class="field"><textarea id="dncBox" rows="5" placeholder="Paste numbers here, one per line or mixed in with other text"></textarea></div>
+      <div class="dncbtns">
+        <button class="btn primary" type="button" data-d="add">Add these numbers</button>
+        <button class="btn" type="button" data-d="file">Upload a file</button>
+      </div>
+      <div class="dncbtns">
+        <button class="btn" type="button" data-d="check">Check or remove a number</button>
+        ${n ? '<button class="btn" type="button" data-d="dl">Download the list</button>' : ''}
+      </div>
+      <div class="mfoot"><button class="btn primary" type="button" data-x>Done</button></div>`, 'small');
+    $('[data-x]', m).onclick = closeModal;
+    const addPhones = (set) => {
+      const added = dncSet([...set], true);
+      const sw = sweepDnc();
+      save(true); renderAll();
+      showDnc(`Added <b>${added.toLocaleString()}</b> new number${added === 1 ? '' : 's'}` + (set.size - added ? ` (${(set.size - added).toLocaleString()} were already on it)` : '') + '.' +
+        (sw.removed ? ` Took <b>${sw.removed}</b> untouched ${sw.removed === 1 ? 'person' : 'people'} off your sheets.` : '') +
+        (sw.kept ? ` ${sw.kept} you\u2019d already worked ${sw.kept === 1 ? 'stays' : 'stay'}, marked \u201cDo-not list\u201d.` : ''));
+    };
+    m.addEventListener('click', (e) => {
+      const d = e.target.closest('[data-d]')?.dataset.d; if (!d) return;
+      if (d === 'add') { const set = phonesIn($('#dncBox').value); if (!set.size) { toast('No phone numbers found in that text'); return; } addPhones(set); }
+      if (d === 'file') {
+        const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.txt,.csv,.tsv,.xlsx,.xls,.xlsm,.ods';
+        inp.onchange = async () => {
+          const f = inp.files[0]; if (!f) return;
+          try {
+            let text;
+            if (/\.(xlsx|xls|xlsm|ods)$/i.test(f.name)) { const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' }); text = wb.SheetNames.map((n) => XLSX.utils.sheet_to_csv(wb.Sheets[n])).join('\n'); }
+            else text = await f.text();
+            const set = phonesIn(text); if (!set.size) { toast('No phone numbers found in that file'); return; }
+            addPhones(set);
+          } catch (err) { toast('Could not read that file: ' + err.message); }
+        };
+        inp.click();
+      }
+      if (d === 'dl') download(`lakestate-do-not-list-${new Date().toISOString().slice(0, 10)}.txt`, Object.keys(db.dnc).filter(onDnc).sort().map(fmtPhone).join('\r\n'), 'text/plain');
+      if (d === 'check') promptBox('Check a number', '', (v) => {
+        const p = normPhone(v); if (p.length !== 10) { toast('Type a 10-digit number'); return; }
+        if (!onDnc(p)) { showDnc(`${esc(fmtPhone(p))} is <b>not</b> on your do-not list.`); return; }
+        confirmBox('On your do-not list', `${esc(fmtPhone(p))} is on the list. Take it off?`, 'Take it off', () => { dncSet([p], false); save(true); renderAll(); showDnc(`Took ${esc(fmtPhone(p))} off the list.`); }, { label: 'Keep it', fn: () => showDnc() });
+      });
+    });
+  }
 
   function deleteWeek(b) {
     if (!b) return;
@@ -871,6 +958,7 @@
         db.leads = [...db.leads.filter((l) => !ids.has(l.id)), ...d.leads.map((l) => ({ ...l, updatedAt: nowISO() }))];
         db.batches = [...db.batches.filter((b) => !bids.has(b.id)), ...(d.batches || []).map((b) => ({ ...b, updatedAt: nowISO() }))];
         for (const id of [...ids, ...bids]) delete db.tombstones[id];
+        for (const [p, e] of Object.entries(d.dnc || {})) { const o = db.dnc[p]; if (!o || e[0] > o[0]) db.dnc[p] = e; }
         reindex(); save(true); ui.animate = true; renderAll(); toast('Backup restored');
       });
     } catch (err) { toast('Could not read that file: ' + err.message); }
@@ -1011,13 +1099,13 @@
       const mm = readMap();
       const recs = data.map((r) => toRecord(r, headers, mm));
       const withPhone = recs.filter((r) => r.phone);
-      const seen = new Set(); let dup = 0, inFile = 0;
-      withPhone.forEach((r) => { if (seen.has(r.phone)) inFile++; else { seen.add(r.phone); if (byPhone.has(kind + ':' + r.phone)) dup++; } });
+      const seen = new Set(); let dup = 0, inFile = 0, dn = 0;
+      withPhone.forEach((r) => { if (seen.has(r.phone)) inFile++; else { seen.add(r.phone); if (onDnc(r.phone)) dn++; else if (byPhone.has(kind + ':' + r.phone)) dup++; } });
       const cols = ['name', 'company', 'phone', 'city', 'sheetNotes'];
       $('#impPreview', m).innerHTML = `<table><thead><tr>${['Name', 'Company', 'Phone', 'City', 'Notes'].map((x) => `<th>${x}</th>`).join('')}</tr></thead><tbody>` +
         recs.slice(0, 8).map((r) => `<tr>${cols.map((c) => `<td>${esc(c === 'phone' ? fmtPhone(r.phone) : r[c])}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
       $('#impSummary', m).innerHTML = mm.phone == null ? '<b>Pick the Phone column</b> to continue.'
-        : `<b>${seen.size.toLocaleString()}</b> numbers` + (dup ? ` · <b>${dup}</b> seen before` : '') + (inFile ? ` · ${inFile} repeats in this file (combined)` : '') +
+        : `<b>${(seen.size - dn).toLocaleString()}</b> numbers` + (dn ? ` · <b>${dn}</b> on your do-not list (left out)` : '') + (dup ? ` · <b>${dup}</b> seen before` : '') + (inFile ? ` · ${inFile} repeats in this file (combined)` : '') +
           (recs.length - withPhone.length ? ` · ${recs.length - withPhone.length} rows without a number (skipped)` : '');
       $('[data-ok]', m).disabled = mm.phone == null || !seen.size;
     };
@@ -1032,7 +1120,7 @@
       ui.week[kind] = res.batchId; ui.f[kind] = 'all'; ui.q[kind] = ''; ui.limit[kind] = PAGE;
       const pg = page(kind); $('[data-q]', pg).value = ''; $$('[data-f]', pg).forEach((b) => b.classList.toggle('on', b.dataset.f === 'all'));
       ui.tab = null; switchTab(kind);
-      toast(`Added ${res.added + res.merged} ${kind === 'text' ? 'texts' : 'calls'} for ${shortWeek(wkLabel)}` + (res.skipped ? ` · ${res.skipped} skipped` : ''));
+      toast(`Added ${res.added + res.merged} ${kind === 'text' ? 'texts' : 'calls'} for ${shortWeek(wkLabel)}` + (res.blocked ? ` · ${res.blocked} on your do-not list left out` : '') + (res.skipped ? ` · ${res.skipped} skipped` : ''));
       nextImport();
     };
     refresh();
@@ -1041,13 +1129,14 @@
   function doImport(kind, fileName, label, data, headers, map, dupeMode, template) {
     const batch = { id: uid(), kind, label, fileName, importedAt: nowISO(), updatedAt: nowISO(), count: 0, dupes: 0 };
     if (kind === 'text') batch.template = template ?? DEFAULT_TEMPLATE;
-    let added = 0, merged = 0, skipped = 0;
+    let added = 0, merged = 0, skipped = 0, blocked = 0;
     const seenHere = new Set();
     const clientPhones = new Set(db.leads.filter((l) => l.client && l.phone).map((l) => l.phone));
     let ord = db.leads.reduce((mx, l) => Math.max(mx, l.ord || 0), 0);
     for (const row of data) {
       const r = toRecord(row, headers, map);
       if (!r.phone) continue;
+      if (onDnc(r.phone)) { blocked++; continue; } // on the do-not list
       if (clientPhones.has(r.phone)) { skipped++; continue; } // already a client
       const existing = byPhone.get(kind + ':' + r.phone);
       if (existing) {
@@ -1070,7 +1159,7 @@
     db.batches.push(batch);
     db.leads.sort((a, b) => (a.ord || 0) - (b.ord || 0));
     save(true);
-    return { batchId: batch.id, added, merged, skipped };
+    return { batchId: batch.id, added, merged, skipped, blocked };
   }
 
   /* drag & drop a sheet onto the Calls or Texts page */
@@ -1223,7 +1312,9 @@
     for (const id of Object.keys(tomb)) if (tomb[id] < cutoff) delete tomb[id];
     leads.sort((a, b) => (a.ord || 0) - (b.ord || 0) || (a.createdAt || '').localeCompare(b.createdAt || ''));
     batches.sort((a, b) => (a.importedAt || '').localeCompare(b.importedAt || ''));
-    return { version: 1, leads, batches, tombstones: tomb };
+    const dnc = { ...(r.dnc || {}) };
+    for (const [p, e] of Object.entries(db.dnc || {})) { const o = dnc[p]; if (!o || e[0] >= o[0]) dnc[p] = e; }
+    return { version: 1, leads, batches, tombstones: tomb, dnc };
   }
 
   function syncSchedule(delay = 2500) {
@@ -1244,10 +1335,12 @@
         const remote = await fetchRemote();
         const merged = mergeAll(remote.data);
         const before = stable({ l: db.leads, b: db.batches });
-        db.leads = merged.leads; db.batches = merged.batches; db.tombstones = merged.tombstones;
+        const dncBefore = dncCount();
+        db.leads = merged.leads; db.batches = merged.batches; db.tombstones = merged.tombstones; db.dnc = merged.dnc;
+        if (dncCount() !== dncBefore) sweepDnc();
         reindex();
-        if (stable({ l: db.leads, b: db.batches }) !== before) renderAll();
-        const remoteSame = remote.data && stable({ l: remote.data.leads, b: remote.data.batches, t: remote.data.tombstones || {} }) === stable({ l: merged.leads, b: merged.batches, t: merged.tombstones });
+        if (stable({ l: db.leads, b: db.batches }) !== before || dncCount() !== dncBefore) renderAll();
+        const remoteSame = remote.data && stable({ l: remote.data.leads, b: remote.data.batches, t: remote.data.tombstones || {}, d: remote.data.dnc || {} }) === stable({ l: merged.leads, b: merged.batches, t: merged.tombstones, d: merged.dnc });
         if (!remoteSame) {
           const payload = JSON.stringify({ ...merged, savedAt: nowISO() }, (k, v) => (k === '_hay' ? undefined : v));
           const res = await gh(`/contents/${encodeURIComponent(sync.cfg.path || 'leads.json')}`, {

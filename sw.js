@@ -1,6 +1,6 @@
 /* Offline support: serve the app from cache and refresh it in the background.
    GitHub API calls (sync) are never cached. Bump VERSION when shipping changes. */
-const VERSION = 'leads-v5';
+const VERSION = 'leads-v6';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'vendor/xlsx.full.min.js', 'manifest.webmanifest',
   'icons/favicon-64.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 const FONT_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com'];
