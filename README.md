@@ -7,6 +7,7 @@ A phone and computer app with three pages:
 1. **Calls**: this week's call sheet. Tap a number to dial, then mark the call: *No answer*, *VM*, *Not interested* or *✓ Good*. Good calls become hot leads.
 2. **Texts**: this week's text list. Write the week's message once (`{first}` becomes each person's first name), then tap **Text** on each person to open your messages app with it filled in. Mark *Replied* or *Not interested*, and star anyone worth chasing.
 3. **Hot leads**: people you add yourself (**+ Add**) plus anyone you starred on Calls or Texts. Write down what you know about each one and set a follow-up time. They're grouped into Overdue, Today and Coming up.
+4. **Clients**: everyone who signed. Tap **+ Add** to add one, or open any lead and switch on **Client**. Each client keeps their phone, email, website, address and what you do for them, with Call, Text, Email and Site buttons. A sheet you import later skips any number that's already a client.
 
 Each page has a **New week** button for adding that week's CSV or Excel sheet. Columns like name, phone, company and notes are picked up automatically.
 

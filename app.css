@@ -281,3 +281,18 @@ code{background:#efe9df;padding:1px 5px;border-radius:5px;font-size:12.5px}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
 }
+
+/* clients */
+.hc.client{box-shadow:var(--shadow),inset 4px 0 0 var(--sea)}
+.cl-lines{display:flex;flex-direction:column;gap:4px;margin-top:8px;font-size:13.5px;color:#3c4a52}
+.cl-lines span{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cl-lines svg{width:15px;height:15px;flex:none;fill:none;stroke:var(--muted);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.act.mail,.act.web{background:#eef2f0;color:var(--sea)}
+.chip.client{background:#e3ece8;color:var(--sea)}
+.clientbox{border-radius:14px;padding:12px 14px;background:#f1ede6;transition:background .25s}
+.clientbox.on{background:#e3ece8}
+.clientbox .hotrow span{font-weight:800;color:var(--slate)}
+.clientbox.on .hotrow span{color:var(--sea)}
+.clientbox small{font-weight:600;color:var(--muted);font-size:12px}
+.clientbox .sw.on{background:var(--sea)}
+.tab span{white-space:nowrap}

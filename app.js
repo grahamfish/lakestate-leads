@@ -28,7 +28,7 @@
     tab: 'call',
     week: { call: null, text: null },     // null = newest sheet
     f: { call: 'all', text: 'all' },
-    q: { call: '', text: '', hot: '' },
+    q: { call: '', text: '', hot: '', client: '' },
     limit: { call: PAGE, text: PAGE },
     sel: null, openId: null, animate: true,
   };
@@ -226,7 +226,7 @@
     if (!q) return true;
     const digits = q.replace(/\D/g, '');
     if (digits.length >= 3 && l.phone && l.phone.includes(digits)) return true;
-    const hay = (l._hay ||= [l.name, l.company, l.email, l.address, l.city, l.state, l.notes, l.info, l.sheetNotes, l.callbackNote,
+    const hay = (l._hay ||= [l.name, l.company, l.email, l.website, l.address, l.city, l.state, l.notes, l.info, l.sheetNotes, l.callbackNote,
       ...Object.values(l.extra || {})].join(' ').toLowerCase());
     return q.toLowerCase().split(/\s+/).every((w) => hay.includes(w));
   }
@@ -237,6 +237,22 @@
   function visibleLeads(kind) {
     const q = ui.q[kind].trim(); const f = ui.f[kind];
     return weekLeads(kind).filter((l) => (f === 'todo' ? (l.status || 'new') === 'new' : f === 'done' ? (l.status || 'new') !== 'new' : true) && matches(l, q));
+  }
+  function clientName(l) { return (l.company || l.name || '').trim(); }
+  function clientLeads() {
+    const q = ui.q.client.trim();
+    return db.leads.filter((l) => l.client && matches(l, q)).sort((a, b) => clientName(a).localeCompare(clientName(b), undefined, { sensitivity: 'base' }));
+  }
+  function makeClient(l, srcEl) {
+    const snap = { client: l.client, clientSince: l.clientSince, flagged: l.flagged, callbackAt: l.callbackAt };
+    l.client = true; if (!l.clientSince) l.clientSince = nowISO();
+    l.flagged = false; // won — no longer a hot lead
+    logEvent(l, 'Became a client'); touch(l); burst(srcEl); bump('#cnt-client'); save(); renderAll();
+    toast(`${l.company || l.name || fmtPhone(l.phone)} is now a client`, { label: 'Undo', fn: () => { Object.assign(l, snap); l.history.shift(); touch(l); save(); renderAll(); } });
+  }
+  function unmakeClient(l) {
+    l.client = false; logEvent(l, 'Removed from clients'); touch(l); save(); renderAll();
+    toast('Removed from clients', { label: 'Undo', fn: () => { l.client = true; l.history.shift(); touch(l); save(); renderAll(); } });
   }
   function hotLeads() {
     const q = ui.q.hot.trim();
@@ -255,6 +271,9 @@
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     up: '<svg viewBox="0 0 24 24"><path d="M12 19V7m0 0l-5 5m5-5l5 5M5 4h14"/></svg>',
     x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    mail: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 6.5L12 13l8.5-6.5"/></svg>',
+    users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M16 4.5a3.5 3.5 0 010 7M18 14.5a6.5 6.5 0 013.5 5.5"/></svg>',
+    globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>',
   };
   const page = (kind) => $('#pg-' + kind);
 
@@ -274,11 +293,15 @@
     const hot = db.leads.filter((l) => l.flagged);
     const due = hot.filter((l) => ['overdue', 'today'].includes(dueBucket(l))).length;
     $('#cnt-hot').textContent = due || (hot.length || '');
+    const nc = db.leads.filter((l) => l.client).length;
+    $('#cnt-client').textContent = '';
+    $('#cnt-client').dataset.n = nc;
     document.title = due ? `(${due}) Lakestate Leads` : 'Lakestate Leads';
   }
 
   function renderPage(kind) {
     if (kind === 'hot') return renderHot();
+    if (kind === 'client') return renderClients();
     const pg = page(kind);
     renderWeeks(kind);
     const all = weekLeads(kind);
@@ -364,7 +387,7 @@
       : kind === 'text'
         ? `<a class="act text" href="${esc(smsHref(l, fillTemplate(currentTemplate(l), l)))}" data-contact="1">${ICON.chat}Text</a>`
         : `<a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}${esc(fmtPhone(l.phone))}</a>`;
-    const meta = [statusChip(l), hotChip(l)];
+    const meta = [l.client ? '<span class="chip client">Client</span>' : '', statusChip(l), hotChip(l)];
     if (kind === 'text' && l.phone) meta.push(`<span>${esc(fmtPhone(l.phone))}</span>`);
     const note = l.info || l.notes || l.callbackNote || l.sheetNotes;
     if (note) meta.push(`<span class="note">${esc(note)}</span>`);
@@ -413,6 +436,53 @@
     }
     list.innerHTML = html;
   }
+  function renderClients() {
+    const pg = page('client');
+    const all = db.leads.filter((l) => l.client);
+    const st = $('[data-stats]', pg);
+    if (all.length) {
+      const d = new Date(); const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).toISOString();
+      if (!st.firstChild) st.innerHTML = `<div><div class="k">Clients</div><div class="v orange" data-a></div></div><div><div class="k">New this month</div><div class="v" data-b></div></div><div><div class="k">With email</div><div class="v" data-c></div></div>`;
+      countTo($('[data-a]', st), all.length);
+      countTo($('[data-b]', st), all.filter((l) => (l.clientSince || '') >= monthStart).length);
+      countTo($('[data-c]', st), all.filter((l) => l.email).length);
+    } else st.innerHTML = '';
+    const list = $('[data-list]', pg);
+    $('.tools', pg).hidden = !all.length;
+    if (!all.length) {
+      list.innerHTML = `<div class="empty"><div class="ico">${ICON.users}</div><h3>No clients yet</h3>
+        <p>Keep every client’s contact info in one place. Add them here, or open any lead and switch on “Client” when they sign.</p>
+        <button class="cta" type="button" data-act="add-client">${ICON.plus}Add a client</button></div>`;
+      return;
+    }
+    const leads = clientLeads();
+    if (!leads.length) { list.innerHTML = '<div class="empty"><h3>No matches</h3><p>Try a different search.</p></div>'; return; }
+    let html = ''; let last = null; let i = 0;
+    for (const l of leads) {
+      const ch = (clientName(l)[0] || '#').toUpperCase(); const letter = /[A-Z]/.test(ch) ? ch : '#';
+      if (letter !== last) { html += `<div class="group-h">${letter}<span class="ln"></span></div>`; last = letter; }
+      html += clientCardHTML(l, i++);
+    }
+    list.innerHTML = html;
+  }
+  function webHref(w) { w = (w || '').trim(); return /^https?:\/\//i.test(w) ? w : 'https://' + w; }
+  function clientCardHTML(l, i) {
+    const title = l.company || l.name || 'Unnamed client';
+    const sub = [l.company && l.name ? l.name : '', l.phone ? fmtPhone(l.phone) : ''].filter(Boolean).join(' · ');
+    const info = l.info || l.notes;
+    const since = l.clientSince ? `Client since ${MON[new Date(l.clientSince).getMonth()]} ${new Date(l.clientSince).getFullYear()}` : 'Client';
+    return `<div class="hc client ${ui.animate ? 'enter' : ''} ${ui.sel === l.id ? 'sel' : ''}" data-id="${esc(l.id)}" style="--i:${i}">
+      <div class="hc-top"><div class="who"><b>${esc(title)}</b><span>${esc(sub || l.email || '')}</span></div></div>
+      ${l.email || l.website ? `<div class="cl-lines">${l.email ? `<span>${ICON.mail}${esc(l.email)}</span>` : ''}${l.website ? `<span>${ICON.globe}${esc(l.website.replace(/^https?:\/\//i, '').replace(/\/$/, ''))}</span>` : ''}</div>` : ''}
+      ${info ? `<p class="info">${esc(info)}</p>` : ''}
+      <div class="hc-acts">
+        ${l.phone ? `<a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}Call</a><a class="act text" href="${esc(smsHref(l))}" data-contact="1">${ICON.chat}Text</a>` : ''}
+        ${l.email ? `<a class="act mail" href="mailto:${esc(l.email)}" data-mail="1">${ICON.mail}Email</a>` : ''}
+        ${l.website ? `<a class="act web" href="${esc(webHref(l.website))}" target="_blank" rel="noopener" data-mail="1">${ICON.globe}Site</a>` : ''}
+      </div>
+      <div class="src">${esc(since)}</div>
+    </div>`;
+  }
   function sourceText(l) {
     const kind = listOf(l);
     if (kind === 'manual') return 'Added by you' + (l.createdAt ? ` · ${MON[new Date(l.createdAt).getMonth()]} ${new Date(l.createdAt).getDate()}` : '');
@@ -444,7 +514,7 @@
   function closeSheet() {
     const l = byId.get(ui.openId);
     // A new hot lead left completely empty is thrown away.
-    if (l && (listOf(l) === 'manual' || l.id === ui.freshId) && !l.name && !l.phone && !l.company && !l.info && !l.notes) {
+    if (l && (listOf(l) === 'manual' || l.id === ui.freshId) && !l.name && !l.phone && !l.company && !l.info && !l.notes && !l.email) {
       db.leads = db.leads.filter((x) => x !== l);
       // a week created just for this person goes too
       if (ui.freshBatch && !db.leads.some((x) => (x.batches || []).includes(ui.freshBatch))) db.batches = db.batches.filter((b) => b.id !== ui.freshBatch);
@@ -467,32 +537,37 @@
     const addr = [l.address, l.city, l.state, l.zip].filter(Boolean).join(', ');
     const weeks = (l.batches || []).map((id) => db.batches.find((b) => b.id === id)).filter(Boolean);
     body.innerHTML = `
-      <div class="s-head"><div><h2>${esc(l.name || l.company || (kind === 'manual' ? 'New hot lead' : 'Unknown'))}</h2>${l.name && l.company ? `<div class="co">${esc(l.company)}</div>` : ''}</div>
+      <div class="s-head"><div><h2>${esc(l.name || l.company || (l.client ? 'New client' : kind === 'manual' ? 'New hot lead' : 'Unknown'))}</h2>${l.name && l.company ? `<div class="co">${esc(l.company)}</div>` : ''}</div>
         <button class="x" type="button" data-act="close" aria-label="Close">${ICON.x}</button></div>
       ${l.phone ? `<div class="s-acts"><a class="act" href="${telHref(l.phone)}" data-contact="1">${ICON.phone}Call</a>
-        <a class="act text" href="${esc(smsHref(l, kind === 'text' ? fillTemplate(currentTemplate(l), l) : ''))}" data-contact="1">${ICON.chat}Text</a></div>` : ''}
+        <a class="act text" href="${esc(smsHref(l, kind === 'text' && !l.client ? fillTemplate(currentTemplate(l), l) : ''))}" data-contact="1">${ICON.chat}Text</a>${l.email ? `<a class="act mail" href="mailto:${esc(l.email)}" data-mail="1">${ICON.mail}Email</a>` : ''}</div>` : (l.email ? `<div class="s-acts"><a class="act mail" href="mailto:${esc(l.email)}" data-mail="1">${ICON.mail}Email</a></div>` : '')}
 
-      <div class="sec"><div class="hotbox ${l.flagged ? 'on' : ''}">
+      <div class="sec"><div class="clientbox ${l.client ? 'on' : ''}"><div class="hotrow"><span>${ICON.users.replace('<svg', '<svg style="width:18px;height:18px;vertical-align:-3px"')} Client${l.client && l.clientSince ? ` <small>since ${esc(fmtStamp(l.clientSince).split(' · ')[0].split(',')[0])}</small>` : ''}</span>
+          <button class="sw ${l.client ? 'on' : ''}" type="button" data-act="client" role="switch" aria-checked="${!!l.client}" aria-label="Client"></button></div></div></div>
+
+      ${l.client ? '' : `<div class="sec"><div class="hotbox ${l.flagged ? 'on' : ''}">
         <div class="hotrow"><span>${ICON.star.replace('<svg', '<svg style="color:var(--star);fill:var(--star);stroke:none;vertical-align:-3px"')} Hot lead</span>
           <button class="sw ${l.flagged ? 'on' : ''}" type="button" data-act="hot" role="switch" aria-checked="${!!l.flagged}" aria-label="Hot lead"></button></div>
         ${l.flagged ? `<div class="fu"><input type="datetime-local" id="fuWhen" value="${toLocalInput(l.callbackAt)}" aria-label="Follow up">
           <div class="presets">${[['1h', 'In 1 hour'], ['pm', '3pm'], ['tom', 'Tomorrow'], ['mon', 'Next Monday'], ['wk', '1 week'], ['2wk', '2 weeks']].map(([k, t]) => `<button type="button" data-preset="${k}">${t}</button>`).join('')}</div></div>` : ''}
-      </div></div>
+      </div></div>`}
 
-      ${kind !== 'manual' ? `<div class="sec"><h4>${kind === 'text' ? 'How did the text go?' : 'How did the call go?'}</h4>
+      ${kind !== 'manual' && !l.client ? `<div class="sec"><h4>${kind === 'text' ? 'How did the text go?' : 'How did the call go?'}</h4>
         <div class="stgrid">${ALL_ST[kind].map((s) => `<button type="button" class="q ${s} ${st === s ? 'on' : ''}" data-st="${s}">${STATUSES[s].label}</button>`).join('')}</div></div>` : ''}
 
-      <div class="sec"><h4>About them</h4>
-        <div class="fld"><textarea data-field="info" rows="3" placeholder="What they need, budget, timing, family, anything worth remembering…">${esc(l.info || '')}</textarea></div>
+      <div class="sec"><h4>${l.client ? 'Client info' : 'About them'}</h4>
+        <div class="fld"><textarea data-field="info" rows="3" placeholder="${l.client ? 'What you do for them, their plan and price, renewal date, logins…' : 'What they need, budget, timing, family, anything worth remembering…'}">${esc(l.info || '')}</textarea></div>
         <div class="fld"><label>Name</label><input data-field="name" value="${esc(l.name || '')}" autocomplete="off"></div>
         <div class="fld"><label>Phone</label><input data-field="phone" type="tel" inputmode="tel" value="${esc(fmtPhone(l.phone || ''))}" autocomplete="off"></div>
         <div class="fld"><label>Company</label><input data-field="company" value="${esc(l.company || '')}" autocomplete="off"></div>
         <div class="fld"><label>Email</label><input data-field="email" type="email" inputmode="email" value="${esc(l.email || '')}" autocomplete="off" autocapitalize="off"></div>
+        ${l.client ? `<div class="fld"><label>Website</label><input data-field="website" type="url" inputmode="url" value="${esc(l.website || '')}" autocomplete="off" autocapitalize="off" placeholder="theirbusiness.com"></div>
+        <div class="fld"><label>Address</label><input data-field="address" value="${esc([l.address, l.city, l.state, l.zip].filter(Boolean).join(', '))}" autocomplete="off"></div>` : ''}
         <div class="fld"><label>Notes</label><textarea data-field="notes" rows="3" placeholder="Call notes…">${esc(l.notes || '')}</textarea></div>
         ${l.sheetNotes ? `<div class="from"><b>From the sheet:</b> ${esc(l.sheetNotes)}</div>` : ''}
       </div>
 
-      ${addr || extra.length ? `<div class="sec"><h4>Details</h4><dl class="kv">${addr ? `<dt>Address</dt><dd>${esc(addr)}</dd>` : ''}${extra.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl></div>` : ''}
+      ${(addr && !l.client) || extra.length ? `<div class="sec"><h4>Details</h4><dl class="kv">${addr && !l.client ? `<dt>Address</dt><dd>${esc(addr)}</dd>` : ''}${extra.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl></div>` : ''}
       ${weeks.length ? `<div class="sec"><h4>On sheets</h4>${weeks.map((b) => `<span class="chip" style="margin:0 4px 4px 0">${kindOf(b) === 'text' ? 'Texts' : 'Calls'} · ${esc(shortWeek(b.label))}</span>`).join('')}</div>` : ''}
       <div class="sec"><h4>History</h4>${(l.history || []).length ? `<ul class="hist">${l.history.slice(0, 30).map((h) => `<li><time>${esc(fmtStamp(h.t))}</time><span>${esc(h.text)}</span></li>`).join('')}</ul>` : '<div style="color:var(--muted);font-size:14px">Nothing yet.</div>'}</div>
       <div class="s-foot"><button class="ghost danger" type="button" data-act="delete">Delete</button><button class="btn primary" type="button" data-act="close">Done</button></div>`;
@@ -503,10 +578,12 @@
     const l = byId.get(ui.openId); if (!l) return;
     const t = e.target.closest('button, a'); if (!t) return;
     if (t.dataset.contact) { markContacted(l); return; }
+    if (t.dataset.mail) return;
     if (t.dataset.st) { setStatus(l, t.dataset.st, t); return; }
     if (t.dataset.preset) { l.callbackAt = preset(t.dataset.preset).toISOString(); logEvent(l, `Follow-up set — ${fmtWhen(l.callbackAt)}`); touch(l); save(); renderAll(); return; }
     const act = t.dataset.act;
     if (act === 'close') closeSheet();
+    else if (act === 'client') { if (l.client) unmakeClient(l); else makeClient(l, t); }
     else if (act === 'hot') { if (l.flagged) { l.flagged = false; logEvent(l, 'Removed from hot leads'); touch(l); save(); renderAll(); } else makeHot(l, t); }
     else if (act === 'delete') confirmBox('Delete this lead?', `${esc(l.name || fmtPhone(l.phone) || 'This lead')} will be removed from every device.`, 'Delete', () => {
       db.leads = db.leads.filter((x) => x !== l); reindex(); save(); ui.openId = null; closeSheet(); toast('Lead deleted');
@@ -514,9 +591,11 @@
   });
   sheet.addEventListener('input', (e) => {
     const l = byId.get(ui.openId); const f = e.target.dataset.field; if (!l || !f) return;
-    if (f === 'phone') l.phone = normPhone(e.target.value); else l[f] = e.target.value;
+    if (f === 'phone') l.phone = normPhone(e.target.value);
+    else if (f === 'address') { l.address = e.target.value; l.city = ''; l.state = ''; l.zip = ''; }
+    else l[f] = e.target.value;
     touch(l); save();
-    if (f === 'name') { const h = $('.s-head h2', sheet); if (h) h.textContent = l.name || l.company || 'New hot lead'; }
+    if (f === 'name') { const h = $('.s-head h2', sheet); if (h) h.textContent = l.name || l.company || (l.client ? 'New client' : 'New hot lead'); }
   });
   sheet.addEventListener('change', (e) => {
     const l = byId.get(ui.openId); if (!l) return;
@@ -532,6 +611,14 @@
     db.leads.push(l); reindex(); save();
     openSheet(l.id);
     setTimeout(() => { const el = $('[data-field=name]', sheet); el && el.focus(); }, 380);
+  }
+
+  function addClient() {
+    const l = { id: uid(), ord: Date.now(), list: 'manual', name: '', phone: '', company: '', email: '', website: '', info: '', notes: '', status: 'new', flagged: false,
+      client: true, clientSince: nowISO(), callbackAt: null, batches: [], history: [{ t: nowISO(), text: 'Added as a client' }], createdAt: nowISO(), updatedAt: nowISO() };
+    db.leads.push(l); reindex(); save();
+    openSheet(l.id);
+    setTimeout(() => { const el = $('[data-field=company]', sheet); el && el.focus(); }, 380);
   }
 
   /* ---------- adding calls & texts by hand ---------- */
@@ -643,6 +730,7 @@
       if (a === 'import') { importKind = kind; $('#fileInput').click(); return; }
       if (a === 'more') { ui.limit[kind] += PAGE; renderPage(kind); return; }
       if (a === 'add-hot') { addHotLead(); return; }
+      if (a === 'add-client') { addClient(); return; }
       if (a === 'add') { showAddMenu(kind); return; }
     }
     const wk = e.target.closest('[data-week]');
@@ -653,6 +741,7 @@
     const l = byId.get(card.dataset.id); if (!l) return;
     ui.sel = l.id;
     if (e.target.closest('[data-contact]')) { markContacted(l); return; }
+    if (e.target.closest('[data-mail]')) return;
     const st = e.target.closest('[data-st]'); if (st) { setStatus(l, st.dataset.st, st); return; }
     const hb = e.target.closest('[data-hot]');
     if (hb) { hb.classList.add('pop'); toggleHot(l, hb); return; }
@@ -716,9 +805,9 @@
       <div class="setlist">
         <button type="button" data-s="sync">Phone ↔ computer sync<small>${sync.cfg ? 'Connected — tap to change' : 'Keep the same list on every device'}</small></button>
         <button type="button" data-s="install">Install as an app<small>Home screen icon, full-screen, works offline</small></button>
-        ${kind !== 'hot' && currentBatch(kind) ? `<button type="button" data-s="rename">Rename this week<small>${esc(currentBatch(kind).label)}</small></button>
+        ${(kind === 'call' || kind === 'text') && currentBatch(kind) ? `<button type="button" data-s="rename">Rename this week<small>${esc(currentBatch(kind).label)}</small></button>
         <button type="button" data-s="delweek">Delete this week\u2019s sheet<small>Keeps anyone with notes, a status or a hot star</small></button>` : ''}
-        <button type="button" data-s="export">Export ${kind === 'hot' ? 'hot leads' : kind === 'text' ? 'this week\u2019s texts' : 'this week\u2019s calls'} (CSV)<small>Open in Excel or Google Sheets</small></button>
+        <button type="button" data-s="export">Export ${kind === 'client' ? 'clients' : kind === 'hot' ? 'hot leads' : kind === 'text' ? 'this week\u2019s texts' : 'this week\u2019s calls'} (CSV)<small>Open in Excel or Google Sheets</small></button>
         <button type="button" data-s="backup">Download a backup<small>Everything, as one file</small></button>
         <button type="button" data-s="restore">Restore from a backup</button>
         <button type="button" data-s="wipe" class="danger">Erase everything</button>
@@ -731,10 +820,10 @@
       if (s === 'install') { closeModal(); showInstall(); }
       if (s === 'rename') { const b = currentBatch(kind); promptBox('Rename this week', b.label, (v) => { if (v.trim()) { b.label = v.trim(); b.updatedAt = nowISO(); save(); renderAll(); } }); }
       if (s === 'delweek') deleteWeek(currentBatch(kind));
-      if (s === 'export') { closeModal(); exportCSV(kind === 'hot' ? hotLeads() : weekLeads(kind), kind === 'hot' ? 'hot-leads' : kind === 'text' ? 'texts' : 'calls'); }
+      if (s === 'export') { closeModal(); exportCSV(kind === 'client' ? clientLeads() : kind === 'hot' ? hotLeads() : weekLeads(kind), kind === 'client' ? 'clients' : kind === 'hot' ? 'hot-leads' : kind === 'text' ? 'texts' : 'calls'); }
       if (s === 'backup') { closeModal(); download(`lakestate-leads-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(db, (k, v) => (k === '_hay' ? undefined : v)), 'application/json'); }
       if (s === 'restore') { closeModal(); $('#restoreInput').click(); }
-      if (s === 'wipe') confirmBox('Erase everything?', 'All calls, texts, hot leads and notes will be deleted' + (sync.cfg ? ' on every synced device' : ' on this device') + '. Download a backup first if you might want them.', 'Erase all', () => {
+      if (s === 'wipe') confirmBox('Erase everything?', 'All calls, texts, hot leads, clients and notes will be deleted' + (sync.cfg ? ' on every synced device' : ' on this device') + '. Download a backup first if you might want them.', 'Erase all', () => {
         db = { ...blank(), tombstones: db.tombstones || {} }; reindex(); save(true); ui.week = { call: null, text: null }; ui.animate = true; renderAll(); toast('Everything erased');
       });
     });
@@ -744,7 +833,7 @@
   function deleteWeek(b) {
     if (!b) return;
     const only = db.leads.filter((l) => (l.batches || []).length === 1 && l.batches[0] === b.id);
-    const keep = only.filter((l) => l.flagged || (l.status || 'new') !== 'new' || l.notes || l.info);
+    const keep = only.filter((l) => l.client || l.flagged || (l.status || 'new') !== 'new' || l.notes || l.info);
     confirmBox(`Delete \u201c${esc(b.label)}\u201d?`, `Removes ${only.length - keep.length} untouched ${kindOf(b) === 'text' ? 'texts' : 'calls'} from this sheet.` + (keep.length ? ` ${keep.length} people you\u2019ve worked are kept.` : ''), 'Delete sheet', () => {
       const keepIds = new Set(keep.map((l) => l.id));
       db.leads = db.leads.filter((l) => !(only.includes(l) && !keepIds.has(l.id)));
@@ -764,8 +853,9 @@
   function exportCSV(leads, base) {
     if (!leads.length) { toast('Nothing to export'); return; }
     const extraKeys = [...new Set(leads.flatMap((l) => Object.keys(l.extra || {})))];
-    const head = ['Name', 'Company', 'Phone', 'Email', 'Address', 'City', 'State', 'Zip', 'List', 'Status', 'Hot', 'Follow up', 'About them', 'Notes', 'Sheet notes', 'Sheets', ...extraKeys];
-    const rows = leads.map((l) => [l.name, l.company, fmtPhone(l.phone), l.email, l.address, l.city, l.state, l.zip, listOf(l), STATUSES[l.status || 'new'].label,
+    const head = ['Name', 'Company', 'Phone', 'Email', 'Website', 'Address', 'City', 'State', 'Zip', 'List', 'Status', 'Client', 'Client since', 'Hot', 'Follow up', 'About them', 'Notes', 'Sheet notes', 'Sheets', ...extraKeys];
+    const rows = leads.map((l) => [l.name, l.company, fmtPhone(l.phone), l.email, l.website, l.address, l.city, l.state, l.zip, listOf(l), STATUSES[l.status || 'new'].label,
+      l.client ? 'Yes' : '', l.clientSince ? new Date(l.clientSince).toLocaleDateString() : '',
       l.flagged ? 'Yes' : '', l.callbackAt ? new Date(l.callbackAt).toLocaleString() : '', l.info, l.notes, l.sheetNotes,
       (l.batches || []).map((id) => db.batches.find((b) => b.id === id)?.label).filter(Boolean).join('; '), ...extraKeys.map((k) => (l.extra || {})[k])]);
     download(`lakestate-${base}-${new Date().toISOString().slice(0, 10)}.csv`, '\ufeff' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
@@ -953,10 +1043,12 @@
     if (kind === 'text') batch.template = template ?? DEFAULT_TEMPLATE;
     let added = 0, merged = 0, skipped = 0;
     const seenHere = new Set();
+    const clientPhones = new Set(db.leads.filter((l) => l.client && l.phone).map((l) => l.phone));
     let ord = db.leads.reduce((mx, l) => Math.max(mx, l.ord || 0), 0);
     for (const row of data) {
       const r = toRecord(row, headers, map);
       if (!r.phone) continue;
+      if (clientPhones.has(r.phone)) { skipped++; continue; } // already a client
       const existing = byPhone.get(kind + ':' + r.phone);
       if (existing) {
         if (seenHere.has(r.phone)) { mergeFields(existing, r); continue; }
@@ -1007,7 +1099,7 @@
     if (typing || e.metaKey || e.ctrlKey || e.altKey || !$('#modalWrap').hidden || ui.openId) return;
     document.body.classList.add('kbd');
     if (e.key === '/') { e.preventDefault(); $('[data-q]', page(ui.tab)).focus(); return; }
-    const list = ui.tab === 'hot' ? hotLeads() : visibleLeads(ui.tab).slice(0, ui.limit[ui.tab]);
+    const list = ui.tab === 'client' ? clientLeads() : ui.tab === 'hot' ? hotLeads() : visibleLeads(ui.tab).slice(0, ui.limit[ui.tab]);
     if (!list.length) return;
     let idx = list.findIndex((l) => l.id === ui.sel);
     const cur = idx >= 0 ? list[idx] : null;
@@ -1116,12 +1208,14 @@
     // Same number imported on two devices before syncing: keep one lead.
     const byPh = new Map();
     for (const l of leads) {
-      if (!l.phone) continue;
-      const o = byPh.get(l.phone);
-      if (!o) { byPh.set(l.phone, l); continue; }
+      if (!l.phone || listOf(l) === 'manual') continue;
+      const key = listOf(l) + ':' + l.phone;
+      const o = byPh.get(key);
+      if (!o) { byPh.set(key, l); continue; }
       const [keep, drop] = stamp(l) > stamp(o) ? [l, o] : [o, l];
       keep.batches = [...new Set([...(drop.batches || []), ...(keep.batches || [])])];
-      tomb[drop.id] = now; byPh.set(l.phone, keep);
+      if (drop.client && !keep.client) { keep.client = true; keep.clientSince = drop.clientSince; }
+      tomb[drop.id] = now; byPh.set(key, keep);
     }
     leads = leads.filter((l) => !tomb[l.id] || tomb[l.id] < stamp(l));
     // Forget tombstones after 120 days.
