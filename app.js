@@ -342,7 +342,8 @@
   }
 
   function emptyState(icon, title, body, cta) {
-    return `<div class="empty"><div class="ico">${icon}</div><h3>${title}</h3><p>${body}</p><button class="cta" type="button" data-act="import">${ICON.up}${cta}</button></div>`;
+    return `<div class="empty"><div class="ico">${icon}</div><h3>${title}</h3><p>${body}</p><button class="cta" type="button" data-act="import">${ICON.up}${cta}</button>
+      <div style="margin-top:12px"><button class="ghost" type="button" data-act="add">Or add people by hand</button></div></div>`;
   }
 
   function statusChip(l) {
@@ -443,9 +444,13 @@
   function closeSheet() {
     const l = byId.get(ui.openId);
     // A new hot lead left completely empty is thrown away.
-    if (l && listOf(l) === 'manual' && !l.name && !l.phone && !l.company && !l.info && !l.notes) {
-      db.leads = db.leads.filter((x) => x !== l); reindex(); save();
+    if (l && (listOf(l) === 'manual' || l.id === ui.freshId) && !l.name && !l.phone && !l.company && !l.info && !l.notes) {
+      db.leads = db.leads.filter((x) => x !== l);
+      // a week created just for this person goes too
+      if (ui.freshBatch && !db.leads.some((x) => (x.batches || []).includes(ui.freshBatch))) db.batches = db.batches.filter((b) => b.id !== ui.freshBatch);
+      reindex(); save();
     }
+    ui.freshId = null; ui.freshBatch = null;
     ui.openId = null;
     $('#sheet').classList.remove('open'); $('#sheet').setAttribute('aria-hidden', 'true');
     $('#scrim').hidden = true;
@@ -529,6 +534,106 @@
     setTimeout(() => { const el = $('[data-field=name]', sheet); el && el.focus(); }, 380);
   }
 
+  /* ---------- adding calls & texts by hand ---------- */
+  // The week new people go on: the one being viewed, else this week's sheet, else a new one.
+  function targetBatch(kind) {
+    const cur = ui.week[kind] !== 'all' ? currentBatch(kind) : null;
+    if (cur) return { b: cur, created: false };
+    const label = weekLabel(new Date());
+    const same = batchesOf(kind).filter((b) => b.label === label).pop();
+    if (same) return { b: same, created: false };
+    const b = { id: uid(), kind, label, fileName: 'Added by hand', importedAt: nowISO(), updatedAt: nowISO(), count: 0, dupes: 0 };
+    if (kind === 'text') b.template = (batchesOf('text').slice(-1)[0] || {}).template ?? DEFAULT_TEMPLATE;
+    db.batches.push(b);
+    return { b, created: true };
+  }
+  function nextOrd() { return db.leads.reduce((mx, l) => Math.max(mx, l.ord || 0), 0) + 1; }
+
+  function showAddMenu(kind) {
+    const word = kind === 'text' ? 'text' : 'call';
+    const cur = ui.week[kind] !== 'all' ? currentBatch(kind) : null;
+    const m = openModal(`<h2>Add ${word}s</h2><p class="lead">They go on ${esc(cur ? cur.label : weekLabel(new Date()))}.</p>
+      <div class="setlist">
+        <button type="button" data-a="one">Add one person<small>Type a name and number</small></button>
+        <button type="button" data-a="paste">Paste a list<small>One person per line, e.g. \u201cTom Anderson 218-555-0101\u201d</small></button>
+        <button type="button" data-a="file">Upload a sheet<small>CSV or Excel file</small></button>
+      </div><div class="mfoot"><button class="btn" type="button" data-x>Cancel</button></div>`, 'small');
+    $('[data-x]', m).onclick = closeModal;
+    m.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
+      closeModal();
+      if (a === 'one') addOne(kind);
+      if (a === 'paste') showPaste(kind);
+      if (a === 'file') { importKind = kind; $('#fileInput').click(); }
+    });
+  }
+
+  function addOne(kind) {
+    const { b, created } = targetBatch(kind);
+    const l = { id: uid(), ord: nextOrd(), list: kind, name: '', phone: '', company: '', email: '', info: '', notes: '', status: 'new', flagged: false, callbackAt: null,
+      batches: [b.id], history: [{ t: nowISO(), text: `Added by hand to ${b.label}` }], createdAt: nowISO(), updatedAt: nowISO() };
+    db.leads.push(l); reindex();
+    ui.week[kind] = b.id; ui.freshId = l.id; ui.freshBatch = created ? b.id : null; ui.animate = true;
+    save(); renderAll(); openSheet(l.id);
+    setTimeout(() => { const el = $('[data-field=name]', sheet); el && el.focus(); }, 380);
+  }
+
+  // "Tom Anderson, Anderson Docks 218-555-0101" -> name, company, phone
+  function parseLine(line) {
+    const m = line.match(/(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/);
+    if (!m) return null;
+    const phone = normPhone(m[0]);
+    const rest = (line.slice(0, m.index) + ' ' + line.slice(m.index + m[0].length))
+      .split(/\t|,|;|\s[-\u2013|]\s/).map((x) => x.trim()).filter(Boolean);
+    return { phone, name: rest[0] || '', company: rest[1] || '', sheetNotes: rest.slice(2).join(', ') };
+  }
+  function showPaste(kind) {
+    const m = openModal(`<h2>Paste ${kind === 'text' ? 'texts' : 'calls'}</h2>
+      <p class="lead">One person per line. Put the name first, then the number. A company after a comma works too.</p>
+      <div class="field"><textarea id="pasteBox" rows="8" placeholder="Tom Anderson, Anderson Docks 218-555-0101&#10;Lisa Berg 218.555.0102&#10;(218) 555-0103"></textarea></div>
+      <div class="note-box" id="pasteSum">Paste or type your list above.</div>
+      <div class="mfoot"><button class="btn" type="button" data-x>Cancel</button><button class="btn primary" type="button" data-ok disabled>Add</button></div>`);
+    const box = $('#pasteBox', m);
+    const read = () => box.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).map((x) => ({ x, r: parseLine(x) }));
+    box.addEventListener('input', () => {
+      const rows = read(); const ok = rows.filter((r) => r.r); const bad = rows.length - ok.length;
+      $('#pasteSum', m).innerHTML = rows.length
+        ? `<b>${ok.length}</b> ${ok.length === 1 ? 'person' : 'people'} found` + (bad ? ` · ${bad} line${bad === 1 ? '' : 's'} without a phone number (skipped)` : '')
+        : 'Paste or type your list above.';
+      $('[data-ok]', m).disabled = !ok.length;
+    });
+    $('[data-x]', m).onclick = closeModal;
+    $('[data-ok]', m).onclick = () => {
+      const recs = read().filter((r) => r.r).map((r) => r.r);
+      const { b } = targetBatch(kind);
+      let added = 0, again = 0; const seen = new Set();
+      for (const r of recs) {
+        if (seen.has(r.phone)) continue; seen.add(r.phone);
+        const ex = byPhone.get(kind + ':' + r.phone);
+        if (ex) {
+          mergeFields(ex, { ...r, extra: {} });
+          if (!(ex.batches || []).includes(b.id)) {
+            ex.batches = [...(ex.batches || []), b.id]; ex.ord = nextOrd();
+            if (!ex.flagged && !CLOSED.has(ex.status)) ex.status = 'new';
+            logEvent(ex, `On ${b.label} again`); again++;
+          }
+          touch(ex); continue;
+        }
+        const l = { id: uid(), ord: nextOrd(), list: kind, ...r, email: '', info: '', notes: '', extra: {}, status: 'new', flagged: false, callbackAt: null,
+          batches: [b.id], history: [{ t: nowISO(), text: `Added by hand to ${b.label}` }], createdAt: nowISO(), updatedAt: nowISO() };
+        db.leads.push(l); byId.set(l.id, l); byPhone.set(kind + ':' + l.phone, l); added++;
+      }
+      b.count = db.leads.filter((l) => (l.batches || []).includes(b.id)).length; b.updatedAt = nowISO();
+      db.leads.sort((a, c) => (a.ord || 0) - (c.ord || 0));
+      closeModal();
+      ui.week[kind] = b.id; ui.f[kind] = 'all'; ui.animate = true;
+      $$('[data-f]', page(kind)).forEach((x) => x.classList.toggle('on', x.dataset.f === 'all'));
+      save(); renderAll();
+      toast(`Added ${added} ${kind === 'text' ? 'text' : 'call'}${added === 1 ? '' : 's'}` + (again ? ` · ${again} already on an earlier week` : ''));
+    };
+    setTimeout(() => box.focus(), 50);
+  }
+
   /* ---------- page interactions ---------- */
   function onPageClick(e) {
     const kind = e.currentTarget.dataset.kind;
@@ -538,6 +643,7 @@
       if (a === 'import') { importKind = kind; $('#fileInput').click(); return; }
       if (a === 'more') { ui.limit[kind] += PAGE; renderPage(kind); return; }
       if (a === 'add-hot') { addHotLead(); return; }
+      if (a === 'add') { showAddMenu(kind); return; }
     }
     const wk = e.target.closest('[data-week]');
     if (wk) { ui.week[kind] = wk.dataset.week; ui.limit[kind] = PAGE; ui.animate = true; renderAll(); return; }
@@ -584,7 +690,9 @@
 
   /* ---------- modal helpers ---------- */
   function openModal(html, cls = '') {
-    const m = $('#modal'); m.className = 'modal ' + cls; m.innerHTML = html; $('#modalWrap').hidden = false;
+    // A fresh element each time, so handlers from an earlier dialog can't fire again.
+    const old = $('#modal'); const m = old.cloneNode(false); old.replaceWith(m);
+    m.className = 'modal ' + cls; m.innerHTML = html; $('#modalWrap').hidden = false;
     return m;
   }
   function closeModal() { $('#modalWrap').hidden = true; $('#modal').innerHTML = ''; }
